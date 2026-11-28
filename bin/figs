@@ -3,21 +3,27 @@
 #
 #   figs [DIR]            fzf list of PNG/JPG/GIF/SVG/PDF changed in the last 7 days under DIR
 #                         (default: the git repo you're in, else this dir), with a viu preview
-#     enter                 view the figure full-screen (any key returns to the list)
+#     enter                 view the figure full-screen; q, enter or esc returns to the list
 #     tab                   mark several
 #     ctrl-o / alt-enter    print the marked (or current) paths and quit, e.g. cp $(figs) ~/out/
 #     ctrl-y                copy the path to your clipboard (OSC 52, works through ssh and zellij)
 #     ctrl-r                rescan
 #     ctrl-/                hide or show the preview
+#     ctrl-c                quit (from the list or the full-screen view)
 #   figs -d N [DIR]       last N days instead of 7     figs -a [DIR]   any age
 #   figs ls [DIR]         the plain list, no fzf
-#   figs show FILE...     draw figures full-width right here
+#   figs show FILE...     draw figures full-width right here (a PDF with several pages opens
+#                         the page viewer)
+#   figs show -p N FILE   draw page N of a PDF, no keys
 #   figs -w [FILE|DIR]    watch: redraw FILE whenever it changes. Given a dir (or nothing),
 #                         always show the newest figure written there, so you can watch a plot
-#                         while Claude iterates on it. Ctrl-C to stop.
+#                         while Claude iterates on it. q or ctrl-c to stop.
 #
-# PDFs show their first page (pdftoppm), SVGs go through inkscape; both are cached in
-# ~/.cache/figs. Symlinks are followed and .gitignore is ignored, so results/ dirs count.
+# PDF pages, in the full-screen view, `figs show` and `figs -w`: right/left arrows (or space
+# and b, j/k, n/p, PgDn/PgUp) turn pages, g/G (Home/End) jump to the first/last. In -w the page
+# you're on is kept when the PDF is rebuilt.
+# PDF pages are drawn with pdftoppm, SVGs with inkscape; both are cached in ~/.cache/figs.
+# Symlinks are followed and .gitignore is ignored, so results/ dirs count.
 # Drawing: figs asks the terminal what it supports. Ghostty/kitty get full-resolution kitty
 # images (outside zellij), sixel terminals get sixel (also inside zellij), everything else
 # (Alacritty, Terminal.app, …) chafa's text rendering. FIGS_MODE=kitty|sixel|symbols|blocks
@@ -44,6 +50,7 @@ probe_mode() {
     [[ $resp =~ $'\e'\[\?[0-9\;]*c$ ]] && break      # DA1 reply ends the exchange
   done
   stty "$old" <&3; exec 3>&-
+  [[ $resp == *$'\x03'* ]] && { echo quit; return; }   # ctrl-c pressed while the terminal was raw
   if [[ $resp == *"_Gi=31;OK"* ]]; then echo kitty
   elif [[ $resp =~ \[\?[0-9\;]*\;4(\;[0-9\;]*)?c ]]; then echo sixel
   else echo symbols; fi
@@ -53,6 +60,7 @@ if [[ -z ${FIGS_MODE:-} ]]; then
     __*|ls|list|-h|--help|help) FIGS_MODE=symbols ;;    # children/no drawing: never probe
     *) FIGS_MODE=$(probe_mode) ;;
   esac
+  [[ $FIGS_MODE == quit ]] && exit 130
 fi
 export FIGS_MODE      # fzf's preview children must not probe (fzf owns the terminal then)
 EXTS=(-e png -e jpg -e jpeg -e gif -e webp -e bmp -e svg -e pdf)
@@ -65,19 +73,28 @@ root() {
   else git rev-parse --show-toplevel 2>/dev/null || pwd; fi
 }
 
-# A PNG/JPG/... path viu can read for FILE (converting PDF/SVG once, cached by path+mtime).
-raster() {
-  local f=$1 ext=${1##*.}; ext=${ext,,}
+# Number of pages (1 for anything but a PDF).
+npages() {
+  [[ ${1,,} == *.pdf ]] || { echo 1; return; }
+  local n; n=$(pdfinfo "$1" 2>/dev/null | awk '/^Pages:/{print $2}')
+  echo "${n:-1}"
+}
+
+# A PNG/JPG/... path viu can read for FILE, page PAGE of a PDF (converting PDF/SVG once,
+# cached by path+mtime+page; written under a temp name so a prefetch never shows half a file).
+raster() {  # FILE [PAGE]
+  local f=$1 pg=${2:-1} ext=${1##*.}; ext=${ext,,}
   case $ext in pdf|svg) ;; *) echo "$f"; return ;; esac
-  local key; key=$(printf '%s %s' "$f" "$(stat -c %Y "$f" 2>/dev/null)" | md5sum | cut -c1-16)
-  local out=$CACHE/$key.png
+  local key; key=$(printf '%s %s %s' "$f" "$(stat -c %Y "$f" 2>/dev/null)" "$pg" | md5sum | cut -c1-16)
+  local out=$CACHE/$key.png tmp=$CACHE/tmp-$key-$BASHPID
   if [[ ! -s $out ]]; then
     if [[ $ext == pdf ]]; then
-      pdftoppm -png -r 150 -f 1 -l 1 -singlefile "$f" "${out%.png}" 2>/dev/null
+      pdftoppm -png -r 150 -f "$pg" -l "$pg" -singlefile "$f" "$tmp" 2>/dev/null
     else
-      inkscape "$f" --export-type=png --export-filename="$out" -w 1400 >/dev/null 2>&1 \
-        || convert -density 150 "$f" "$out" 2>/dev/null
+      inkscape "$f" --export-type=png --export-filename="$tmp.png" -w 1400 >/dev/null 2>&1 \
+        || convert -density 150 "$f" "$tmp.png" 2>/dev/null
     fi
+    [[ -s $tmp.png ]] && mv -f "$tmp.png" "$out"; rm -f "$tmp.png"
   fi
   [[ -s $out ]] && echo "$out"
 }
@@ -109,9 +126,9 @@ kitty_png() {  # IMG COLS ROWS
 # With chafa: FIGS_MODE=sixel or kitty draws real pixels (zellij passes sixel through;
 # kitty graphics doesn't survive zellij); symbols (default) is chafa's sharp text mode.
 # Without chafa, viu half-blocks (viu stretches if given -w and -h, so we pick the width).
-draw() {
+draw() {  # FILE COLS ROWS [PAGE]
   local f=$1 cols=$2 rows=$3 img wh w h
-  img=$(raster "$f") || true
+  img=$(raster "$f" "${4:-1}") || true
   if [[ -z $img ]]; then echo "(can't render ${f##*/})"; return; fi
   if [[ -n $CHAFA && $FIGS_MODE != blocks ]]; then
     case $FIGS_MODE in
@@ -156,41 +173,125 @@ newest() {  # newest figure under DIR changed in the last day
     | sort -t$'\t' -k1,1nr | head -1 | cut -f2
 }
 
-caption() {
-  local f=$1
-  printf '\e[1m%s\e[0m  \e[2m%s ago, %s\e[0m\n' "$f" "$(ago "$(stat -c %Y "$f")")" "$(du -h "$f" | cut -f1)"
+caption() {  # FILE [PAGE PAGES]
+  local f=$1 pages=""
+  (( ${3:-1} > 1 )) && pages="  page ${2:-1} of $3"
+  printf '\e[1m%s\e[0m\e[33m%s\e[0m  \e[2m%s ago, %s\e[0m\n' "$f" "$pages" "$(ago "$(stat -c %Y "$f")")" \
+    "$(du -h "$f" | cut -f1)"
 }
 
-show() {
-  local cols rows f
+# One page of FILE, full width, with its caption.
+draw_page() {  # FILE PAGE PAGES
+  local cols rows
   cols=$(tput cols 2>/dev/null || echo 100); rows=$(tput lines 2>/dev/null || echo 40)
+  draw "$1" "$cols" $((rows - 3)) "$2"; caption "$1" "$2" "$3"
+  (( $2 < $3 )) && ( raster "$1" $(($2 + 1)) >/dev/null 2>&1 & )   # get the next page ready
+  return 0
+}
+
+# One keypress from the terminal, as a name: next prev first last quit, or the key itself.
+# $1 = timeout in seconds ("" = wait); "none" on timeout. ctrl-c stays a signal (see the traps).
+readkey() {
+  local k r="" rc t=()
+  [[ -n ${1:-} ]] && t=(-t "$1")
+  IFS= read -rsn1 "${t[@]}" k < /dev/tty 2>/dev/null; rc=$?
+  if (( rc > 128 )); then echo none; return; fi                       # timed out
+  if (( rc != 0 )); then [[ -n ${1:-} ]] && sleep "$1"; echo none; return; fi   # no terminal
+  [[ $k == $'\e' ]] && IFS= read -rsn5 -t 0.05 r < /dev/tty 2>/dev/null
+  case "$k$r" in
+    ' '|n|j|l|$'\e[C'|$'\e[B'|$'\e[6~')          echo next ;;
+    b|p|k|h|$'\e[D'|$'\e[A'|$'\e[5~')            echo prev ;;
+    g|$'\e[H'|$'\e[1~'|$'\eOH')                  echo first ;;
+    G|$'\e[F'|$'\e[4~'|$'\eOF')                  echo last ;;
+    q|Q)                                         echo quit ;;
+    '')                                          echo enter ;;
+    $'\e')                                       echo esc ;;
+    *)                                           echo key ;;
+  esac
+}
+
+# ctrl-c anywhere: clear the images, restore the cursor, and quit figs altogether (inside fzf's
+# full-screen view, tell fzf to quit too: browse binds enter to check $FIGS_QUIT afterwards).
+quit_all() {
+  kclear /dev/tty; tput cnorm 2>/dev/null; echo
+  [[ -n ${FIGS_QUIT:-} ]] && : > "$FIGS_QUIT"
+  exit 130
+}
+
+# Full-screen view of FILE. A PDF's pages turn with the arrow keys; q/enter/esc returns.
+# A single image returns on any key.
+page_view() {  # FILE [PAGE]
+  local f=$1 pg=${2:-1} n k draw=1
+  n=$(npages "$f"); (( pg > n )) && pg=$n
+  trap quit_all INT TERM
+  tput civis 2>/dev/null
+  while :; do
+    if (( draw )); then
+      kclear /dev/tty; clear; draw_page "$f" "$pg" "$n"
+      if (( n > 1 )); then printf '\e[2m←/→ page · g/G first/last · q back\e[0m'
+      else printf '\e[2m(any key)\e[0m'; fi
+    fi
+    k=$(readkey); draw=1
+    (( n == 1 )) && break
+    case $k in
+      next)  (( pg < n )) && pg=$((pg + 1)) || draw=0 ;;
+      prev)  (( pg > 1 )) && pg=$((pg - 1)) || draw=0 ;;
+      first) pg=1 ;;
+      last)  pg=$n ;;
+      quit|enter|esc|none) break ;;      # none: no terminal to read from
+      *)     draw=0 ;;
+    esac
+  done
+  kclear /dev/tty; tput cnorm 2>/dev/null
+  trap - INT TERM
+}
+
+show() {  # [-p PAGE] FILE...
+  local f pg="" n
+  if [[ ${1:-} == -p ]]; then pg=${2:-1}; shift 2; fi
   for f in "$@"; do
     [[ -f $f ]] || { echo "no such file: $f" >&2; continue; }
-    draw "$f" "$cols" $((rows - 3)); caption "$f"
+    n=$(npages "$f")
+    if [[ -z $pg && $n -gt 1 && -t 0 && -t 1 ]]; then page_view "$f"; continue; fi
+    local p=${pg:-1}; (( p > n )) && p=$n; (( p < 1 )) && p=1
+    draw_page "$f" "$p" "$n"
   done
 }
 
 watch_fig() {
-  local target=${1:-} dir="" f last="" stamp
+  local target=${1:-} dir="" f cur="" last="" lastm="" m turn pg=1 n=1 k wait
   if [[ -z $target || -d $target ]]; then dir=$(root "$target"); fi
-  trap 'tput cnorm; echo; exit 0' INT TERM
+  trap 'kclear /dev/tty; tput cnorm; echo; exit 0' INT TERM
   tput civis
+  wait=${FIGS_INTERVAL:-$([[ -n $dir ]] && echo 5 || echo 1)}   # dir scans cost ~1s of Lustre time
   while :; do
     if [[ -n $dir ]]; then f=$(newest "$dir"); else f=$target; fi
     if [[ -n $f && -f $f ]]; then
-      stamp="$f $(stat -c %Y "$f") $(tput cols)x$(tput lines)"
-      if [[ $stamp != "$last" ]]; then
-        sleep 0.3   # let the writer finish
-        clear; show "$f"
-        [[ -n $dir ]] && printf '\e[2mwatching %s for new figures (ctrl-c to stop)\e[0m' "$dir" \
-                      || printf '\e[2mwatching for changes (ctrl-c to stop)\e[0m'
-        last=$stamp
+      [[ $f != "$cur" ]] && { cur=$f; pg=1; }
+      m="$f $(stat -c %Y "$f")"
+      if [[ "$m $(tput cols)x$(tput lines) $pg" != "$last" ]]; then
+        if [[ $m != "$lastm" ]]; then        # newly written: let the writer finish
+          sleep 0.3; m="$f $(stat -c %Y "$f")"; n=$(npages "$f"); (( pg > n )) && pg=$n
+        fi
+        kclear; clear; draw_page "$f" "$pg" "$n"
+        turn=""; (( n > 1 )) && turn="←/→ page · "
+        [[ -n $dir ]] && printf '\e[2mwatching %s for new figures · %sq or ctrl-c to stop\e[0m' "$dir" "$turn" \
+                      || printf '\e[2mwatching for changes · %sq or ctrl-c to stop\e[0m' "$turn"
+        last="$m $(tput cols)x$(tput lines) $pg"; lastm=$m
       fi
     elif [[ -z $last ]]; then
       clear; echo "waiting for a figure ${dir:+under $dir }..."; last=waiting
     fi
-    if [[ -n $dir ]]; then sleep "${FIGS_INTERVAL:-5}"; else sleep "${FIGS_INTERVAL:-1}"; fi  # dir scans cost ~1s of Lustre time
+    k=$(readkey "$wait")
+    case $k in
+      next)  (( pg < n )) && pg=$((pg + 1)) ;;
+      prev)  (( pg > 1 )) && pg=$((pg - 1)) ;;
+      first) pg=1 ;;
+      last)  pg=$n ;;
+      quit|esc) break ;;
+    esac
   done
+  kclear; tput cnorm; echo
 }
 
 # Kitty images live on a layer above the text, so redrawing text doesn't remove them:
@@ -215,6 +316,7 @@ browse() {
   local dir=$1 days=$2 label lc start=()
   [[ $days == all ]] && label="any age" || label="last ${days}d"
   lc=$(listcache "$dir" "$days")
+  export FIGS_QUIT=$CACHE/quit.$$; rm -f "$FIGS_QUIT"   # set by ctrl-c in the full-screen view
   # tidy old preview copies now and then
   ( fd -t f --changed-before 7d . "$CACHE" -X rm -f >/dev/null 2>&1 & )
   if [[ -s $lc ]]; then
@@ -225,16 +327,16 @@ browse() {
   { if [[ -s $lc ]]; then cat "$lc"; else listing_cached "$dir" "$days"; fi; } \
     | fzf --multi --no-sort --reverse --ansi "${start[@]}" \
       --delimiter=$'\t' --with-nth=2 \
-      --header="$dir ($label) · enter view · tab mark · ctrl-o print · ctrl-y copy path · ctrl-r rescan" \
+      --header="$dir ($label) · enter view (PDF: ←/→ pages) · tab mark · ctrl-o print · ctrl-y copy path · ctrl-r rescan" \
       --preview="'$SELF' __preview {1}" \
       --preview-window='right,60%,border-left' \
-      --bind="enter:execute('$SELF' __full {1})" \
+      --bind="enter:execute('$SELF' __full {1})+transform('$SELF' __after)" \
       --bind="ctrl-y:execute-silent('$SELF' __copy {1})+change-header(copied {1})" \
       --bind="ctrl-r:reload-sync('$SELF' __listc '$dir' '$days')" \
       --bind="ctrl-/:toggle-preview" \
       --bind="ctrl-o:accept,alt-enter:accept" \
     | cut -f1
-  kclear /dev/tty
+  kclear /dev/tty; rm -f "$FIGS_QUIT"
 }
 
 days=7; cmd=browse
@@ -246,10 +348,10 @@ while [[ $# -gt 0 ]]; do
     ls|list) cmd=ls; shift ;;
     show) shift; show "$@"; exit ;;
     __preview)
-      kclear; f=$2; caption "$f" | sed 's/^/ /'
+      kclear; f=$2; caption "$f" 1 "$(npages "$f")" | sed 's/^/ /'
       draw "$f" "${FZF_PREVIEW_COLUMNS:-60}" $(( ${FZF_PREVIEW_LINES:-30} - 2 )); exit ;;
-    __full) kclear /dev/tty; clear; show "$2"; printf '\e[2m(any key)\e[0m'; read -rsn1 < /dev/tty
-            kclear /dev/tty; exit ;;
+    __full) page_view "$2"; exit ;;
+    __after) [[ -n ${FIGS_QUIT:-} && -e $FIGS_QUIT ]] && { rm -f "$FIGS_QUIT"; echo abort; }; exit 0 ;;
     __copy) osc52 "$2"; exit ;;
     __list) listing "$2" "$3"; exit ;;
     __listc) listing_cached "$2" "$3"; exit ;;

@@ -22,7 +22,9 @@
 # PDF pages, in the full-screen view, `figs show` and `figs -w`: right/left arrows (or space
 # and b, j/k, n/p, PgDn/PgUp) turn pages, g/G (Home/End) jump to the first/last. In -w the page
 # you're on is kept when the PDF is rebuilt.
-# PDF pages are drawn with pdftoppm, SVGs with inkscape; both are cached in ~/.cache/figs.
+# PDF pages are drawn with pdftoppm at 300 dpi (FIGS_PDF_DPI), SVGs with inkscape 2400 px wide
+# (FIGS_SVG_W); both are cached in ~/.cache/figs. In Ghostty/kitty, images are sent at the
+# screen's real pixel size (read from the terminal; FIGS_CELL=WxH px per cell overrides).
 # Symlinks are followed and .gitignore is ignored, so results/ dirs count.
 # Drawing: figs asks the terminal what it supports. Ghostty/kitty get full-resolution kitty
 # images (outside zellij), sixel terminals get sixel (also inside zellij), everything else
@@ -63,6 +65,21 @@ if [[ -z ${FIGS_MODE:-} ]]; then
   [[ $FIGS_MODE == quit ]] && exit 130
 fi
 export FIGS_MODE      # fzf's preview children must not probe (fzf owns the terminal then)
+
+# Pixel size of one character cell (WxH), so kitty images match the screen's real resolution
+# (a HiDPI screen has ~18x36 px cells). From the window's pixel size (TIOCGWINSZ, which ssh passes
+# on); 10x20 if the terminal doesn't say. FIGS_CELL=WxH overrides.
+if [[ -z ${FIGS_CELL:-} && $FIGS_MODE == kitty ]]; then
+  FIGS_CELL=$(python3 - 2>/dev/null <<'EOF'
+import fcntl, os, struct, termios
+fd = os.open("/dev/tty", os.O_RDONLY)
+r, c, x, y = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))
+w, h = (x // c, y // r) if r and c and x and y else (0, 0)
+print(f"{w}x{h}" if w >= 4 and h >= 8 else "10x20")
+EOF
+  ) || FIGS_CELL=10x20
+fi
+export FIGS_CELL=${FIGS_CELL:-10x20}
 EXTS=(-e png -e jpg -e jpeg -e gif -e webp -e bmp -e svg -e pdf)
 EXCL=(-E .git -E .snakemake -E node_modules -E .pixi -E .venv -E venv -E conda -E envs
       -E site-packages -E target -E .ipynb_checkpoints -E '*.egg-info' -E .cache -E __pycache__)
@@ -85,30 +102,33 @@ npages() {
 raster() {  # FILE [PAGE]
   local f=$1 pg=${2:-1} ext=${1##*.}; ext=${ext,,}
   case $ext in pdf|svg) ;; *) echo "$f"; return ;; esac
-  local key; key=$(printf '%s %s %s' "$f" "$(stat -c %Y "$f" 2>/dev/null)" "$pg" | md5sum | cut -c1-16)
+  local dpi=${FIGS_PDF_DPI:-300} svgw=${FIGS_SVG_W:-2400}
+  local key; key=$(printf '%s %s %s %s %s' "$f" "$(stat -c %Y "$f" 2>/dev/null)" "$pg" "$dpi" "$svgw" | md5sum | cut -c1-16)
   local out=$CACHE/$key.png tmp=$CACHE/tmp-$key-$BASHPID
   if [[ ! -s $out ]]; then
     if [[ $ext == pdf ]]; then
-      pdftoppm -png -r 150 -f "$pg" -l "$pg" -singlefile "$f" "$tmp" 2>/dev/null
+      pdftoppm -png -r "$dpi" -f "$pg" -l "$pg" -singlefile "$f" "$tmp" 2>/dev/null
     else
-      inkscape "$f" --export-type=png --export-filename="$tmp.png" -w 1400 >/dev/null 2>&1 \
-        || convert -density 150 "$f" "$tmp.png" 2>/dev/null
+      inkscape "$f" --export-type=png --export-filename="$tmp.png" -w "$svgw" >/dev/null 2>&1 \
+        || convert -density "$dpi" "$f" "$tmp.png" 2>/dev/null
     fi
     [[ -s $tmp.png ]] && mv -f "$tmp.png" "$out"; rm -f "$tmp.png"
   fi
   [[ -s $out ]] && echo "$out"
 }
 
-# Kitty graphics, sent as a PNG (Ghostty scales it): a downscaled copy at ~10 px per cell,
-# cached, instead of chafa's raw RGBA (1.4 MB per 80x30 preview; slow over ssh).
+# Kitty graphics, sent as a PNG (Ghostty scales it): a copy downscaled to the screen's real
+# pixel size (FIGS_CELL px per cell), cached, instead of chafa's raw RGBA (slow over ssh).
 kitty_png() {  # IMG COLS ROWS
-  local img=$1 cols=$2 rows=$3 w h c r tw th key small
+  local img=$1 cols=$2 rows=$3 w h c r tw th key small cw ch
+  cw=${FIGS_CELL%x*}; ch=${FIGS_CELL#*x}
+  [[ $cw =~ ^[0-9]+$ && $ch =~ ^[0-9]+$ && $cw -gt 0 && $ch -gt 0 ]] || { cw=10; ch=20; }
   read -r w h <<< "$(identify -format '%w %h' "${img}[0]" 2>/dev/null)"
   [[ -n ${w:-} && ${h:-0} -gt 0 ]] || return 1
-  read -r c r <<< "$(awk -v C="$cols" -v R="$rows" -v w="$w" -v h="$h" 'BEGIN{
-      s=C/w; if (2*R/h < s) s=2*R/h; c=int(w*s+0.5); r=int(h*s/2+0.5)
+  read -r c r <<< "$(awk -v C="$cols" -v R="$rows" -v w="$w" -v h="$h" -v cw="$cw" -v ch="$ch" 'BEGIN{
+      s=C*cw/w; if (R*ch/h < s) s=R*ch/h; c=int(w*s/cw+0.5); r=int(h*s/ch+0.5)
       print (c<1?1:c), (r<1?1:r) }')"
-  tw=$((c * 10)); th=$((r * 20))
+  tw=$((c * cw)); th=$((r * ch))
   if [[ ${img,,} == *.png && $w -le $tw && $(stat -c %s "$img") -lt 300000 ]]; then
     small=$img
   else

@@ -88,7 +88,11 @@ fi
 
 case $PWD in /tmp*|/var/tmp*) echo "bq: warning: cwd $PWD is node-local; the job will start in the node's own /tmp and logs/outputs here won't appear. Submit from lustre." >&2 ;; esac
 mkdir -p "$logdir"; logdir=$(cd "$logdir" && pwd)
-if [[ -n $arr ]]; then jname="$name[$arr]"; lp="$logdir/$name.%J.%I"; else jname=$name; lp="$logdir/$name.%J"; fi
+# LSF wants the slot limit outside the brackets: name[1-100]%20, not name[1-100%20]
+if [[ -n $arr ]]; then
+  arange=${arr%%\%*}; alim=; [[ $arr == *%* ]] && alim="%${arr#*%}"
+  jname="$name[$arange]$alim"; lp="$logdir/$name.%J.%I"
+else jname=$name; lp="$logdir/$name.%J"; fi
 
 script="set -o pipefail"
 [[ -n $mods ]] && script+="; source /etc/profile.d/modules.sh; module load ${mods//,/ }"

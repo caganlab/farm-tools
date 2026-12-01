@@ -84,6 +84,18 @@ then prints the exact commands in the order to run them. `relcheck -V 0.4.0` pla
 `-w DIR` drafts a bioconda recipe (with the source tarball's sha256 once the tag is pushed), and
 `-n NAME` tries another bioconda name. It only reads; you run the commands.
 
+**`cspace`** is for people who run Claude Code on shared machines. Claude Code keeps every session's
+temp files and scratchpad in `/tmp/claude-UID`. That is the node's local `/tmp`, shared with everyone
+on it, and big build folders and test data pile up there. `cspace` shows how full `/tmp` is and how
+much of it is yours. It breaks that down by project and session (still open or ended), lists each
+session's biggest folders with rebuildable build folders flagged, and lists stray files left directly
+in `/tmp`. `cspace clean` deletes what is safe: ended sessions' folders, build folders, and old temp
+folders and stray files, only when nothing in them has been written for two days (`--days N`). It
+shows everything first and asks; `--dry` prints the `rm` commands. To move Claude's temp files off
+`/tmp` for good, export `CLAUDE_CODE_TMPDIR=/a/dir/of/yours` (mode 0700, e.g. on Lustre) in your shell
+profile. New sessions then use it, and `cspace` looks there too, showing your group's file-count quota
+on Lustre. `cspace hook` is a Claude Code SessionStart hook that warns when `/tmp` is 85% full.
+
 ## Examples
 
 The outputs below are real (trimmed, paths shortened), except the `bjpick` sketch.
@@ -239,6 +251,7 @@ farm's head nodes.
 | `md` | `mdcat` (or Python `rich` with `md -r`) |
 | `tol` | Python 3; access to the Sanger ToL data tree |
 | `relcheck` | Python 3, git, internet access; `cargo` for Rust repos; `gh` and `dist` (cargo-dist) to run the steps it prints |
+| `cspace` | Python 3; `lfs` for the Lustre quota line (optional) |
 
 ## Other LSF sites
 

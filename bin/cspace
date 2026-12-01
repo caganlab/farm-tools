@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""cspace: how much space your Claude sessions' temp files use on THIS machine, and what is safe to clean.
+
+  cspace            for each Claude temp folder (the node's /tmp/claude-UID, and the Lustre one set by
+                    CLAUDE_CODE_TMPDIR): per project and session (open or ended), the biggest folders
+                    in each scratchpad, flagged when they are build folders (cargo target dirs, venvs)
+                    that can be rebuilt; stray files left directly in /tmp; how full /tmp is (and the
+                    team's Lustre file-count quota); and how much `cspace clean` would free
+  cspace clean      delete what is safe, after showing it and asking:
+                      - the temp folders of sessions that have ended
+                      - build folders (cargo target dirs) in any session
+                      - other folders at the top of a Claude temp folder, and stray files in /tmp
+                    ...only when nothing in them was written in the last --days N (default 2).
+                    It never touches an open session's own data (except its build folders), nor
+                    Claude Code's own folders. --dry prints rm commands instead; --yes skips asking.
+  cspace hook       (SessionStart hook) one warning line when /tmp here is >= 85% full
+
+Where Claude keeps temp files: $CLAUDE_CODE_TMPDIR/claude-UID, else /tmp/claude-UID. To keep them
+off a shared /tmp, export CLAUDE_CODE_TMPDIR=/a/big/dir/of/yours (mode 0700) in your shell profile;
+sessions started after that use it. cspace looks in /tmp, in $CLAUDE_CODE_TMPDIR, and in any folders
+listed in CSPACE_ROOTS (colon-separated). On Lustre it also shows your group's file-count quota
+(CSPACE_GROUP, default your primary group). /tmp is local to each machine and shared with everyone
+on it, so run cspace on the machine in question.
+Open sessions are found from ~/.claude/sessions; that needs to see other processes, so run
+cspace in your own shell or outside the sandbox (cspace says when it can't tell).
+"""
+import glob, grp, json, os, re, shutil, socket, stat, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+UID = os.getuid()
+TMP_ROOT = f"/tmp/claude-{UID}"
+HOST = socket.gethostname().split(".")[0]
+TTY = sys.stdout.isatty()
+def c(t, code): return f"\033[{code}m{t}\033[0m" if TTY else str(t)
+bold, dim, red, yellow, green = (lambda t: c(t, "1")), (lambda t: c(t, "2")), (lambda t: c(t, "31")), \
+    (lambda t: c(t, "33")), (lambda t: c(t, "32"))
+WARN_PCT = 85
+PROTECT = {"bash-edit-diff", "bundled-skills", "plugin-tool-staging", "zsh"}   # Claude Code's own / the shell's
+_MH = re.sub(r"[^A-Za-z0-9]", "-", HOME)
+SHORT = [(_MH + "-", "~/"), (_MH, "~")]                  # project folders are named after their path
+
+
+def gb(b): return f"{b / 1e9:5.2f} GB"
+def day(t): return time.strftime("%m-%d %H:%M", time.localtime(t)) if t else "-"
+
+
+def roots():
+    """The Claude temp folders to look at: /tmp's, $CLAUDE_CODE_TMPDIR's, and CSPACE_ROOTS."""
+    rs = [TMP_ROOT]
+    for b in [os.environ.get("CLAUDE_CODE_TMPDIR", "")] + os.environ.get("CSPACE_ROOTS", "").split(":"):
+        if not b:
+            continue
+        b = b.rstrip("/")
+        r = b if os.path.basename(b) == f"claude-{UID}" else os.path.join(b, f"claude-{UID}")
+        if r not in rs:
+            rs.append(r)
+    return [r for r in rs if os.path.isdir(r)]
+
+
+def fs_usage(path="/tmp"):
+    s = os.statvfs(path)
+    total, free = s.f_blocks * s.f_frsize, s.f_bavail * s.f_frsize
+    used = total - s.f_bfree * s.f_frsize
+    return total, used, free, 100 * used / (used + free) if used + free else 0   # as df's Use%
+
+
+def lustre_files(path):
+    """'82.6M of 85.0M files (97%)' for the group's quota on the Lustre fs holding path, or ''."""
+    mnt = "/".join(path.split("/")[:3])
+    try:
+        group = os.environ.get("CSPACE_GROUP") or grp.getgrgid(os.getgid()).gr_name
+        out = subprocess.run(["lfs", "quota", "-g", group, mnt], capture_output=True, text=True,
+                             timeout=10).stdout.split()
+        i = out.index(mnt)
+        files, flimit = int(out[i + 5].rstrip("*")), int(out[i + 7])
+        return f"{group} files {files / 1e6:.1f}M of {flimit / 1e6:.1f}M ({100 * files / flimit:.0f}%)" if flimit else ""
+    except Exception:
+        return ""
+
+
+def walk(p):
+    """(bytes on disk, newest mtime, files) for a file or folder, without following links."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return 0, 0, 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_blocks * 512, st.st_mtime, 1
+    tot, new, n = 0, st.st_mtime, 0
+    for r, ds, fs in os.walk(p):
+        for x in fs + ds:
+            try:
+                s = os.lstat(os.path.join(r, x))
+            except OSError:
+                continue
+            tot += s.st_blocks * 512; new = max(new, s.st_mtime); n += 1
+    return tot, new, n
+
+
+def kind(p):
+    if any(os.path.exists(os.path.join(p, x)) for x in ("CACHEDIR.TAG", "release/.fingerprint", "debug/.fingerprint")):
+        return "cargo build"
+    if os.path.exists(os.path.join(p, "pyvenv.cfg")) or os.path.exists(os.path.join(p, "conda-meta")):
+        return "python env"
+    return ""
+
+
+def sessions():
+    """{sessionId: info} for sessions started on this machine; info['live'] is True/False/None (can't tell)."""
+    me = ""
+    try:
+        me = open("/etc/machine-id").read().strip()
+    except OSError:
+        pass
+    see = True
+    cp = os.environ.get("CLAUDE_PID", "")
+    if cp.isdigit() and not os.path.exists(f"/proc/{cp}"):
+        see = False                                   # sandboxed: other processes are hidden
+    out = {}
+    for f in glob.glob(os.path.join(HOME, ".claude", "sessions", "*.json")):
+        try:
+            i = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        here = bool(me) and me in i.get("pidDomain", "").replace("-", "")
+        i["live"] = (os.path.exists(f"/proc/{i.get('pid')}") if here else False) if see else None
+        i["here"] = here
+        out[i.get("sessionId")] = i
+    return out, see
+
+
+def project_name(d):
+    n = os.path.basename(d)
+    for a, b in SHORT:
+        if n.startswith(a):
+            return b + n[len(a):]
+    return n
+
+
+def scan_root(root, ss, see):
+    items = []
+    for top in sorted(os.listdir(root)):
+        if top in PROTECT or top.startswith(("cc-", "claude-")):
+            continue
+        p = os.path.join(root, top)
+        if not os.path.isdir(p) or os.path.islink(p):
+            tot, new, n = walk(p)
+            items.append(dict(root=root, cat="top", path=p, size=tot, new=new, files=n, kind="")); continue
+        if not top.startswith("-"):
+            tot, new, n = walk(p)
+            items.append(dict(root=root, cat="top", path=p, size=tot, new=new, files=n, kind=kind(p))); continue
+        for sid in sorted(os.listdir(p)):                # a project: its children are session dirs
+            sp = os.path.join(p, sid)
+            if not os.path.isdir(sp):
+                continue
+            info = ss.get(sid, {})
+            # a session open on another machine (Lustre is shared) counts as open
+            live = (True if info.get("live") else None if not see else
+                    (None if info and not info.get("here") else False))
+            tot, new, n = walk(sp)
+            sess = dict(root=root, cat="session", path=sp, project=project_name(p), sid=sid, live=live,
+                        status=info.get("status", ""), size=tot, new=new, files=n, parts=[])
+            for base in (os.path.join(sp, "scratchpad"), sp):
+                if not os.path.isdir(base):
+                    continue
+                for ch in os.listdir(base):
+                    q = os.path.join(base, ch)
+                    if q == os.path.join(sp, "scratchpad"):
+                        continue
+                    t2, n2, f2 = walk(q)
+                    k = kind(q) if os.path.isdir(q) else ""
+                    sess["parts"].append(dict(path=q, size=t2, new=n2, files=f2, kind=k))
+                    if os.path.isdir(q) and not k:            # a build folder one level down
+                        for ch2 in ("target", "build", ".venv", "venv"):
+                            q2 = os.path.join(q, ch2)
+                            if os.path.isdir(q2) and kind(q2):
+                                t3, n3, f3 = walk(q2)
+                                sess["parts"].append(dict(path=q2, size=t3, new=n3, files=f3, kind=kind(q2)))
+            items.append(sess)
+    return items
+
+
+def scan():
+    ss, see = sessions()
+    items = []
+    for r in roots():
+        items += scan_root(r, ss, see)
+    for e in os.listdir("/tmp"):                      # stray: yours, directly in /tmp
+        p = "/tmp/" + e
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if st.st_uid != UID or e.startswith(("claude-", "cc-daemon-", "zellij-")):
+            continue
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            continue
+        tot, new, n = walk(p)
+        items.append(dict(root="/tmp", cat="stray", path=p, size=tot, new=new, files=n,
+                          kind=kind(p) if stat.S_ISDIR(st.st_mode) else ""))
+    other = sum(walk(e)[0] for e in glob.glob(f"/tmp/claude-host-{UID}") + glob.glob(f"/tmp/cc-daemon-{UID}"))
+    return items, see, other
+
+
+def plan(items, days):
+    """What `clean` would delete: list of (path, size, why)."""
+    cut = time.time() - days * 86400
+    out = []
+    for it in items:
+        if it["cat"] == "session":
+            if it["live"] is False and it["new"] < cut:
+                out.append((it["path"], it["size"], "ended session")); continue
+            for pt in it["parts"]:
+                if pt["kind"] == "cargo build" and pt["new"] < cut:
+                    out.append((pt["path"], pt["size"], "build folder"))
+        elif it["new"] < cut:
+            out.append((it["path"], it["size"], "stray file in /tmp" if it["cat"] == "stray" else "old temp folder"))
+    keep, last = [], None                             # drop anything inside something already listed
+    for p in sorted(out, key=lambda x: x[0]):
+        if last and p[0].startswith(last + "/"):
+            continue
+        keep.append(p); last = p[0]
+    return keep
+
+
+def show_root(root, items, n_parts):
+    sess = [i for i in items if i["cat"] == "session"]
+    by = {}
+    for s in sess:
+        by.setdefault(s["project"], []).append(s)
+    for proj, ss in sorted(by.items(), key=lambda kv: -sum(s["size"] for s in kv[1])):
+        ptot = sum(s["size"] for s in ss)
+        if ptot < 20e6:
+            continue
+        print(bold(f"  {gb(ptot)}  {proj}"))
+        for s in sorted(ss, key=lambda s: -s["size"]):
+            if s["size"] < 10e6:
+                continue
+            mark = green("open ") if s["live"] else dim("ended") if s["live"] is False else "?    "
+            st = f" {s['status']}" if s["live"] and s["status"] else ""
+            print(f"    {gb(s['size'])}  {mark} {s['sid'][:8]}{st}" + dim(f"  last write {day(s['new'])}"))
+            for pt in sorted(s["parts"], key=lambda p: -p["size"])[:n_parts]:
+                if pt["size"] < 50e6:
+                    break
+                k = yellow(f" [{pt['kind']}]") if pt["kind"] else ""
+                print(f"        {gb(pt['size'])}  {os.path.relpath(pt['path'], s['path'])}{k}"
+                      + dim(f"  {day(pt['new'])}, {pt['files']} files"))
+    tops = sorted([i for i in items if i["cat"] == "top"], key=lambda i: -i["size"])
+    if tops and sum(i["size"] for i in tops) > 20e6:
+        print(bold(f"  {gb(sum(i['size'] for i in tops))}  loose at the top (not in a session folder)")
+              + dim(f"  {len(tops)} items, {sum(i['files'] for i in tops)} files"))
+        for i in tops[:n_parts]:
+            if i["size"] < 20e6:
+                break
+            k = yellow(f" [{i['kind']}]") if i["kind"] else ""
+            print(f"        {gb(i['size'])}  {os.path.basename(i['path'])}{k}" + dim(f"  {day(i['new'])}, {i['files']} files"))
+
+
+def report(n_parts=6, days=2):
+    items, see, other = scan()
+    total, used, free, pct = fs_usage("/tmp")
+    on_tmp = sum(i["size"] for i in items if i["root"] in (TMP_ROOT, "/tmp")) + other
+    print(bold(f"{HOST}  /tmp {gb(total).strip()}, {pct:.0f}% full, {gb(free).strip()} free")
+          + ("  " + red("<- nearly full: clean up") if pct >= WARN_PCT else "")
+          + f"   yours: {gb(on_tmp).strip()} ({100 * on_tmp / used if used else 0:.0f}% of what's used)")
+    if not see:
+        print(yellow("can't see other processes here (sandbox?), so open/ended sessions are unknown; "
+                     "run cspace in your own shell for that"))
+    for r in roots():
+        ri = [i for i in items if i["root"] == r]
+        extra = lustre_files(r) if r.startswith("/lustre/") else "node-local, shared with everyone on " + HOST
+        print("\n" + bold(f"{gb(sum(i['size'] for i in ri)).strip()} in {r}") + dim(f"  ({extra})"))
+        show_root(r, ri, n_parts)
+    strays = sorted([i for i in items if i["cat"] == "stray"], key=lambda i: -i["size"])
+    if strays:
+        print("\n" + bold(f"{gb(sum(i['size'] for i in strays)).strip()} in {len(strays)} stray files/folders directly in /tmp")
+              + dim("  (sessions should use their scratchpad or Lustre instead)"))
+        for i in strays[:3]:
+            print(f"        {gb(i['size'])}  {i['path']}" + dim(f"  {day(i['new'])}"))
+    pl = plan(items, days)
+    print()
+    if pl:
+        print(f"`cspace clean` would free {bold(gb(sum(p[1] for p in pl)).strip())} "
+              f"({len(pl)} items untouched for {days:g}+ days: "
+              + ", ".join(f"{sum(1 for p in pl if p[2] == w)} {w}" for w in sorted({p[2] for p in pl})) + ")")
+    else:
+        print(f"nothing for `cspace clean` (no build folders, ended sessions or stray files untouched for {days:g}+ days)")
+
+
+def clean(days, dry, yes):
+    items, see, _ = scan()
+    if not see and not dry:
+        sys.exit("cspace clean: can't see other processes here (sandbox?), so it can't tell which sessions are "
+                 "open. Run it in your own shell, or outside the sandbox.")
+    pl = plan(items, days)
+    if not pl:
+        print(f"nothing to clean (nothing safe untouched for {days:g}+ days)"); return
+    for p, s, why in sorted(pl, key=lambda x: -x[1]):
+        print((f"rm -rf {p!r}   # {gb(s).strip()}, {why}") if dry else f"  {gb(s)}  {why:17}  {p}")
+    if dry:
+        return
+    print(f"total {gb(sum(p[1] for p in pl)).strip()} in {len(pl)} items")
+    if not yes:
+        if os.environ.get("CLAUDECODE") or not sys.stdin.isatty():
+            sys.exit("cspace clean: shown only. Ask the user, then rerun with --yes.")
+        if input("delete these? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("nothing deleted"); return
+    freed = 0
+    for p, s, _ in pl:
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.remove(p)
+            freed += s
+        except OSError as e:
+            print(red(f"could not remove {p}: {e}"))
+    total, used, free, pct = fs_usage("/tmp")
+    print(green(f"freed {gb(freed).strip()}") + f"; /tmp now {pct:.0f}% full, {gb(free).strip()} free")
+
+
+def hook():
+    try:
+        total, used, free, pct = fs_usage("/tmp")
+    except OSError:
+        return
+    if pct >= WARN_PCT:
+        print(f"[tmp] /tmp on {HOST} is {pct:.0f}% full ({free / 1e9:.1f} GB free) and is shared with other "
+              f"users. Tell the user, and suggest `cspace` (what's theirs) and `cspace clean`. Don't write to /tmp "
+              f"directly: use your scratchpad, and delete build folders when you're done. Setting "
+              f"CLAUDE_CODE_TMPDIR moves Claude's temp files off /tmp for new sessions.")
+
+
+def main():
+    a = sys.argv[1:]
+    days = 2.0
+    if "--days" in a:
+        i = a.index("--days"); days = float(a[i + 1]); del a[i:i + 2]
+    if a and a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip()); return
+    if not a:
+        report(days=days)
+    elif a[0] == "clean":
+        clean(days, "--dry" in a, "--yes" in a)
+    elif a[0] == "hook":
+        hook()
+    else:
+        sys.exit(f"cspace: unknown command {a[0]} (cspace -h)")
+
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    main()

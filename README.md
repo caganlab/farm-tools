@@ -271,6 +271,26 @@ chafa binary that isn't on `PATH`, `MDCAT` likewise for mdcat, and (with zellij)
 If you use Claude Code, `bjstat` also tells you which Claude session submitted each set of jobs, by
 reading the session files under `~/.claude`. Without them that column is simply left out.
 
+## Optional: Claude Code skills
+
+If you use Claude Code, `skills/` holds skills that a Claude session loads when a task calls for
+them. `./install.sh --claude` links them into `~/.claude/skills`.
+
+**`testing`** is a method for testing bioinformatics tools on a cluster, distilled from many
+sessions of testing genomics tools on this farm. It helps Claude choose between and run:
+- golden byte-identical regression harnesses (for refactors and optimisations);
+- differential tests against reference tools such as samtools, seqkit, gffread and bcftools;
+- hand-rolled robustness and differential fuzzing as LSF job arrays;
+- truth sets, held-out data and gates for scientific methods;
+- before/after benchmarks;
+- regression tests for every bug found.
+
+It also carries the lessons that cost the most time: testing a stale binary, a harness bug that
+looks like a result, a gate that can't fail, and scratch files filling `/tmp` or the Lustre
+file-count quota. `skills/testing/templates/` has a ready golden harness (`run.sh`, `compare.py`,
+`check.sh`) and fuzz scripts (`lsf_run.sh`, `snapshot.sh`, `fuzz_diff.sh`). They are plain shell
+and Python, usable without Claude.
+
 ## Optional: zellij
 
 Nothing above needs zellij. If you do use it (a terminal multiplexer, like tmux), the jobs picker

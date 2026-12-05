@@ -1,0 +1,21 @@
+# tier|name|arguments  ($C = corpus dir). Each case runs in its own empty directory, so relative
+# output names (-o out) land there and are compared too. q = quick, every check; s = slow, checkpoints.
+q|h1|--help
+q|h2|stats --help
+q|v1|--version
+q|a1|stats $C/small.fa
+q|a2|stats $C/small.fa.gz
+q|a3|stats $C/small.bgz
+q|a4|stats - < $C/small.fa
+q|a5|stats -j 1 $C/small.fa
+q|a6|stats -j 8 $C/small.fa
+q|e1|stats $C/empty.fa
+q|e2|stats $C/no_final_newline.fa
+q|e3|stats $C/crlf.fa
+q|e4|stats $C/iupac_lowercase.fa
+q|e5|stats $C/dup_ids.fa
+q|x1|stats $C/truncated.fa.gz
+q|x2|stats $C/does_not_exist.fa
+q|x3|stats --window -5 $C/small.fa
+q|o1|extract $C/small.fa chr1:1-100 -o out.fa
+s|b1|stats $C/big_genome.fa.gz

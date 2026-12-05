@@ -7,6 +7,8 @@
 #   --zellij               optional extra: also set up for zellij (links zbig and zpick, puts the
 #                          zswitch plugin in ~/.config/zellij/plugins; with --deps also downloads
 #                          zellij if you don't have it). Flags combine: --deps --zellij
+#   --claude               optional extra: also link the Claude Code skills in skills/ (testing)
+#                          into ~/.claude/skills, so Claude sessions can load them
 #
 # Links, not copies, so `git pull` in this directory updates the tools. Existing files in $PREFIX
 # with the same name are never overwritten (you're told instead). Undo: ./install.sh --uninstall
@@ -15,11 +17,12 @@ set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFIX=${PREFIX:-$HOME/.local/bin}
 PLUGDIR=${XDG_CONFIG_HOME:-$HOME/.config}/zellij/plugins
-deps=0; zj=0; uninstall=0
+SKILLDIR=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills
+deps=0; zj=0; cl=0; uninstall=0
 for a in "$@"; do
   case $a in
-    --deps) deps=1 ;; --zellij) zj=1 ;; --uninstall) uninstall=1 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --deps) deps=1 ;; --zellij) zj=1 ;; --claude) cl=1 ;; --uninstall) uninstall=1 ;;
+    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "install.sh: unknown option $a (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -31,6 +34,10 @@ if (( uninstall )); then
   done
   t=$PLUGDIR/zswitch.wasm
   [[ -L $t && $(readlink "$t") == "$REPO/zellij/zswitch.wasm" ]] && rm "$t" && echo "removed $t"
+  for d in "$REPO"/skills/*/; do
+    t=$SKILLDIR/$(basename "$d")
+    [[ -L $t && $(readlink "$t") == "${d%/}" ]] && rm "$t" && echo "removed $t"
+  done
   exit 0
 fi
 
@@ -48,6 +55,15 @@ if (( zj )); then                                  # session-switch plugin used 
   if [[ -L $t && $(readlink "$t") == "$f" ]]; then echo "  zswitch.wasm  already linked"
   elif [[ -e $t || -L $t ]]; then echo "  zswitch.wasm  SKIPPED: $t already exists (not ours)"
   else ln -s "$f" "$t"; echo "  zswitch.wasm  -> $PLUGDIR"; fi
+fi
+if (( cl )); then                                  # Claude Code skills
+  mkdir -p "$SKILLDIR"
+  for d in "$REPO"/skills/*/; do
+    f=${d%/}; name=$(basename "$f"); t=$SKILLDIR/$name
+    if [[ -L $t && $(readlink "$t") == "$f" ]]; then echo "  skill $name  already linked"
+    elif [[ -e $t || -L $t ]]; then echo "  skill $name  SKIPPED: $t already exists (not ours)"
+    else ln -s "$f" "$t"; echo "  skill $name  -> $SKILLDIR"; fi
+  done
 fi
 
 case ":$PATH:" in *":$PREFIX:"*) ;; *)

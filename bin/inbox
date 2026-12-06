@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""inbox: what needs you across your Claude Code sessions, jobs and projects, most urgent first.
+
+  inbox           waiting on you, unread replies, failures, decisions owed, reviews; then a "next" list
+  inbox -a        also list working and quiet sessions
+  inbox --no-net  skip the parts that need the network (GitHub reviews, chores' GitHub check)
+
+For each Claude Code session running on THIS machine (from ~/.claude/sessions) it reads the end
+of the session's transcript:
+  waiting   a permission prompt is open, or its last reply asks you something (the question is shown)
+  unread    it finished a turn you haven't looked at yet (needs zrecent's view records; otherwise
+            every reply from the last day is listed as "finished")
+  stopped   your last message has no reply (interrupted)
+  working   it is busy
+Then, when the tools are there:
+  - LSF: your jobs that exited with an error (`bjobs -a`).
+  - chores: cron jobs that failed or were missed, and commits waiting to be pushed.
+  - A project hub (~/hub or $HUB_DIR): projects whose "Blocked on" names you.
+  - gh: open pull requests that request your review, or mention you, updated in the last 14 days
+    (cached for 15 minutes).
+  - /tmp on this machine when it is 85% full or more.
+Nothing is sent to the sessions; transcripts are only read. Run it in your own shell: inside a
+sandbox it cannot see which sessions are alive.
+"""
+import datetime as dt, glob, json, os, re, shutil, socket, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser("~")
+CL = os.path.join(HOME, ".claude")
+HOST = socket.gethostname().split(".")[0]
+NOW = time.time()
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), "inbox")
+SEEN = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "zrecent", HOST, "seen")
+ZTAB = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "claude-ztab")
+TTY = sys.stdout.isatty()
+def c(t, code): return f"\033[{code}m{t}\033[0m" if TTY else str(t)
+bold, dim, red, yellow, green, cyan = (lambda t: c(t, "1")), (lambda t: c(t, "2")), (lambda t: c(t, "31")), \
+    (lambda t: c(t, "33")), (lambda t: c(t, "32")), (lambda t: c(t, "36"))
+ASKS = re.compile(r"\b(shall i|should i|do you want|would you like|want me to|let me know|which (?:one|option|of)|"
+                  r"ok to|okay to|go ahead\?|your call|decide|approve|confirm)\b", re.I)
+
+
+def ago(t):
+    s = max(0, NOW - t)
+    return f"{int(s // 60)}m" if s < 3600 else f"{s / 3600:.0f}h" if s < 86400 else f"{s / 86400:.0f}d"
+
+
+def run(cmd, timeout=15):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def clip(s, n):
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# ---------- Claude sessions ----------
+def machine_id():
+    try:
+        return open("/etc/machine-id").read().strip()
+    except OSError:
+        return ""
+
+
+def zellij_name(pid):
+    try:
+        for e in open(f"/proc/{pid}/environ", "rb").read().split(b"\0"):
+            if e.startswith(b"ZELLIJ_SESSION_NAME="):
+                return e.split(b"=", 1)[1].decode()
+    except OSError:
+        pass
+    return None
+
+
+def transcript(info):
+    d = os.path.join(CL, "projects", re.sub(r"[^A-Za-z0-9]", "-", info.get("cwd", "")))
+    p = os.path.join(d, f"{info.get('sessionId')}.jsonl")
+    if os.path.exists(p):
+        return p
+    started = info.get("startedAt", 0) / 1000
+    cands = [q for q in glob.glob(os.path.join(d, "*.jsonl")) if os.path.getmtime(q) >= started]
+    return max(cands, key=os.path.getmtime) if cands else None
+
+
+def ts(e):
+    t = e.get("timestamp")
+    if not t:
+        return None
+    try:
+        return dt.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def last_turn(path, tail=3_000_000):
+    """(last assistant text, its time, ended_normally, user_spoke_last, user prompt time)"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2); size = f.tell(); f.seek(max(0, size - tail))
+            lines = f.read().split(b"\n")
+    except OSError:
+        return None
+    text, t_text, ended, user_last, t_user = "", None, False, False, None
+    for raw in reversed(lines):
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        typ, msg = e.get("type"), e.get("message") or {}
+        content = msg.get("content")
+        if typ == "user" and not text:
+            real = isinstance(content, str) or (isinstance(content, list) and
+                                                any(p.get("type") == "text" for p in content if isinstance(p, dict)))
+            if real and not e.get("isMeta") and not str(content).lstrip().startswith(("<command", "<local-command",
+                                                                                      "<system-reminder", "[SYSTEM",
+                                                                                      "This session is being continued",
+                                                                                      "<task-notification")):
+                user_last, t_user = True, ts(e)
+                break
+        if typ == "assistant" and isinstance(content, list):
+            parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            if parts and any(x.strip() for x in parts):
+                text = "\n".join(parts); t_text = ts(e)
+                ended = msg.get("stop_reason") in ("end_turn", None, "stop_sequence")
+                break
+    return text, t_text, ended, user_last, t_user
+
+
+def question_in(text):
+    """The question the reply ends on, if it asks one."""
+    body = re.sub(r"```.*?```", " ", text, flags=re.S)
+    paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+    tail = " ".join(paras[-3:])
+    sents = re.split(r"(?<=[.?!])\s+", tail)
+    qs = [s for s in sents if s.rstrip("*_` )").endswith("?")]
+    if qs:
+        return re.sub(r"[*_`#>]", "", qs[-1]).strip()
+    last = paras[-1] if paras else ""
+    if ASKS.search(last):
+        return re.sub(r"[*_`#>]", "", re.split(r"(?<=[.!])\s+", last)[-1]).strip()
+    return None
+
+
+def first_sentence(text):
+    body = re.sub(r"```.*?```", " ", text, flags=re.S)
+    body = re.sub(r"[*_`#>|]", "", body).strip()
+    return re.split(r"(?<=[.!?])\s+", body, maxsplit=1)[0] if body else ""
+
+
+def sessions():
+    me, out, elsewhere, see = machine_id(), [], 0, True
+    cp = os.environ.get("CLAUDE_PID", "")
+    if cp.isdigit() and not os.path.exists(f"/proc/{cp}"):
+        see = False
+    for f in glob.glob(os.path.join(CL, "sessions", "*.json")):
+        try:
+            info = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        if me and me not in info.get("pidDomain", "").replace("-", ""):
+            if NOW - info.get("statusUpdatedAt", 0) / 1000 < 3 * 86400:
+                elsewhere += 1
+            continue
+        pid = info.get("pid")
+        if see and not os.path.exists(f"/proc/{pid}"):
+            continue
+        zs = zellij_name(pid) if see else None
+        name = zs or info.get("name") or os.path.basename(info.get("cwd", "")) or "?"
+        s = dict(name=name, zellij=zs, cwd=info.get("cwd", ""), status=info.get("status", "?"),
+                 since=info.get("statusUpdatedAt", 0) / 1000, self=str(pid) == cp)
+        p = transcript(info)
+        lt = last_turn(p) if p else None
+        if lt:
+            s["text"], s["t_text"], s["ended"], s["user_last"], s["t_user"] = lt
+        ztab = os.path.join(ZTAB, zs) if zs else None
+        if ztab and os.path.exists(ztab):
+            try:
+                state, *t = open(ztab).read().split()
+                s["ztab"], s["ztab_t"] = state, float(t[0]) if t else 0
+            except (OSError, ValueError):
+                pass
+        if zs and os.path.exists(os.path.join(SEEN, zs)):
+            try:
+                s["seen"] = float(open(os.path.join(SEEN, zs)).read().strip() or 0)
+            except (OSError, ValueError):
+                pass
+        out.append(s)
+    return out, elsewhere, see
+
+
+def classify(s):
+    if s["self"]:
+        return "self"
+    if s["status"] == "waiting" or (s.get("ztab") == "ask" and s.get("ztab_t", 0) >= s["since"] - 5):
+        return "prompt"
+    if s["status"] in ("busy", "shell"):
+        return "working"
+    if s.get("user_last"):
+        return "stopped"
+    if s.get("text"):
+        s["question"] = question_in(s["text"])
+        unread = "seen" in s and (s.get("t_text") or 0) > s["seen"] + 5
+        if s["question"]:
+            s["unread"] = unread
+            return "asked"
+        if unread:
+            return "unread"
+        if "seen" not in s and NOW - (s.get("t_text") or 0) < 86400:
+            return "finished"
+    return "quiet"
+
+
+# ---------- other sources ----------
+def lsf_failed():
+    if not shutil.which("bjobs"):
+        return None
+    rc, out = run(["bjobs", "-a", "-noheader", "-o", "jobid job_name stat exit_code finish_time delimiter='|'"])
+    if rc != 0 and not out:
+        return None
+    failed, running, pending = [], 0, 0
+    for line in out.splitlines():
+        f = line.split("|")
+        if len(f) < 5:
+            continue
+        if f[2] == "EXIT":
+            failed.append((f[0], f[1], f[3].strip(), re.sub(r"\s+[A-Z]$", "", f[4].strip())))
+        running += f[2] == "RUN"; pending += f[2] == "PEND"
+    return failed, running, pending
+
+
+def chores_items(net):
+    if not shutil.which("chores"):
+        return []
+    env = dict(os.environ)
+    rc, out = run(["chores"], timeout=40 if net else 10)
+    items, job = [], None
+    for line in out.splitlines():
+        if line and not line.startswith(" "):
+            job = line.split()[0]
+        elif "MISSED" in line or "FAILED" in line:
+            items.append(("failed", f"cron {job}: {clip(line, 110)}"))
+        elif re.search(r"push \d+ commit", line):
+            items.append(("push", f"{job}: {clip(line.replace('to do', ''), 110)}"))
+    return items
+
+
+def hub_blocked():
+    hub = os.environ.get("HUB_DIR", os.path.join(HOME, "hub"))
+    out = []
+    for p in sorted(glob.glob(os.path.join(hub, "projects", "*.md"))):
+        txt = open(p).read()
+        m = re.search(r"^##\s*Blocked on\s*\n(.*?)(?=^##\s|\Z)", txt, re.S | re.M)
+        if not m:
+            continue
+        first = next((l.strip().lstrip("-* ").strip() for l in m.group(1).splitlines() if l.strip()), "")
+        if first and not re.match(r"^(nothing|none|n/a|-)\b", first, re.I) and \
+                re.search(r"\b(user|you|your)\b", first, re.I):
+            out.append((os.path.basename(p)[:-3], first))
+    return out
+
+
+def gh_reviews(net):
+    gh = os.environ.get("GH") or shutil.which("gh")
+    if not gh or not net:
+        return []
+    os.makedirs(CACHE, exist_ok=True)
+    cf = os.path.join(CACHE, "gh.json")
+    try:
+        if NOW - os.path.getmtime(cf) < 900:
+            return json.load(open(cf))
+    except (OSError, ValueError):
+        pass
+    since = (dt.date.today() - dt.timedelta(days=14)).isoformat()
+    items = []
+    for why, flag in (("review requested", "--review-requested=@me"), ("mentions you", "--mentions=@me")):
+        rc, out = run([gh, "search", "prs", flag, "--state=open", f"--updated=>={since}", "--limit", "20",
+                       "--json", "repository,number,title,url,updatedAt"], timeout=12)
+        if rc == 0 and out.strip():
+            for p in json.loads(out):
+                items.append([why, f"{p['repository']['nameWithOwner']}#{p['number']}", p["title"], p["url"]])
+    seen, uniq = set(), []
+    for it in items:
+        if it[1] not in seen:
+            seen.add(it[1]); uniq.append(it)
+    try:
+        json.dump(uniq, open(cf, "w"))
+    except OSError:
+        pass
+    return uniq
+
+
+def tmp_full():
+    try:
+        s = os.statvfs("/tmp")
+        used, free = (s.f_blocks - s.f_bfree) * s.f_frsize, s.f_bavail * s.f_frsize
+        pct = 100 * used / (used + free)
+        return pct if pct >= 85 else None
+    except OSError:
+        return None
+
+
+# ---------- report ----------
+def main():
+    a = sys.argv[1:]
+    if a and a[0] in ("-h", "--help", "help"):
+        print(__doc__.strip()); return
+    show_all, net = "-a" in a, "--no-net" not in a
+    with ThreadPoolExecutor(4) as ex:
+        f_lsf, f_chores, f_gh = ex.submit(lsf_failed), ex.submit(chores_items, net), ex.submit(gh_reviews, net)
+        ss, elsewhere, see = sessions()
+        lsf, chores, gh = f_lsf.result(), f_chores.result(), f_gh.result()
+    for s in ss:
+        s["kind"] = classify(s)
+    nexts = []
+    print(bold(f"inbox  {HOST}") + dim(f"  {time.strftime('%a %d %b %H:%M')}"))
+    if not see:
+        print(yellow("can't see other processes here (sandbox?): run inbox in your own shell"))
+
+    def section(title, rows):
+        if rows:
+            print("\n" + bold(title) + dim(f" ({len(rows)})"))
+            for r in rows:
+                print("  " + r)
+
+    w = max([len(s["name"]) for s in ss] + [8])
+    wait = sorted([s for s in ss if s["kind"] in ("prompt", "asked")],
+                  key=lambda s: -(s.get("t_text") or s["since"]))
+    STALE = 3 * 86400
+    rows = []
+    for s in wait:
+        if s["kind"] == "prompt":
+            rows.append(f"{red(s['name'].ljust(w))}  permission prompt or question open, {ago(s['since'])}")
+            nexts.append(f"{s['name']}: answer its prompt")
+        else:
+            new = yellow(" new") if s.get("unread") else ""
+            stale = NOW - (s.get("t_text") or 0) > STALE
+            line = f"{s['name'].ljust(w)}  asked {ago(s['t_text'])} ago{new}: {clip(s['question'], 110)}"
+            rows.append(dim(line) if stale else yellow(s["name"].ljust(w)) + line[w:])
+            if not stale:
+                nexts.append(f"{s['name']}: reply to its question")
+    section("Waiting on you", rows)
+    stale_n = sum(1 for s in wait if s["kind"] == "asked" and NOW - (s.get("t_text") or 0) > STALE)
+
+    fin = sorted([s for s in ss if s["kind"] in ("unread", "finished")], key=lambda s: -(s.get("t_text") or 0))
+    title = "New replies you haven't read" if any(s["kind"] == "unread" for s in fin) else "Finished in the last day"
+    section(title, [f"{cyan(s['name'].ljust(w))}  {ago(s['t_text'])} ago: {clip(first_sentence(s['text']), 110)}"
+                    for s in fin])
+    nexts += [f"{s['name']}: read its reply" for s in fin if s["kind"] == "unread"]
+
+    stopped = [s for s in ss if s["kind"] == "stopped"]
+    section("Stopped (your last message has no reply)", [f"{s['name'].ljust(w)}  since {ago(s.get('t_user') or s['since'])}"
+                                                          for s in stopped])
+
+    fails, killed = [], {}
+    if lsf:
+        groups = {}
+        for jid, name, code, fin_t in lsf[0]:
+            base = re.sub(r"\[\d+\]$", "", name)
+            # exit 130/137/143 or none: stopped by a signal (bkill, Ctrl-C, TERM), usually on purpose
+            if code in ("", "-", "130", "137", "143"):
+                killed.setdefault(base, 0); killed[base] += 1; continue
+            g = groups.setdefault((base, jid, code), [0, fin_t]); g[0] += 1
+        for (base, jid, code), (n, fin_t) in list(groups.items())[:10]:
+            many = f" x{n}" if n > 1 else ""
+            fails.append(f"{red('LSF')}  {base}{many} ({jid}) exited {code}" + dim(f"  {fin_t}  bjstat {jid}"))
+    fails += [red("cron ") + t for k, t in chores if k == "failed"]
+    if killed:
+        fails.append(dim(f"killed or stopped by a signal (likely on purpose): " +
+                         ", ".join(f"{b}" + (f" x{n}" if n > 1 else "") for b, n in killed.items())))
+    section("Failed jobs" if any("exited" in f for f in fails) else "Jobs", fails)
+    if any("exited" in f for f in fails):
+        nexts.append("look at the failed jobs")
+
+    owed = [f"{yellow(n.ljust(w))}  {clip(t, 110)}" for n, t in hub_blocked()]
+    section("Decisions you owe (hub: blocked on you)", owed)
+
+    rev = [f"{cyan(k)}  {why}: {clip(t, 80)}" + dim(f"  {u}") for why, k, t, u in gh]
+    rev += [t for k, t in chores if k == "push"]
+    section("Reviews and pushes", rev)
+
+    pct = tmp_full()
+    if pct:
+        section("Machine", [red(f"/tmp on {HOST} is {pct:.0f}% full") + " (cspace shows what is yours)"])
+
+    working = [s for s in ss if s["kind"] in ("working", "self")]
+    quiet = [s for s in ss if s["kind"] == "quiet"]
+    if show_all:
+        section("Working", [f"{s['name'].ljust(w)}  {s['status']} for {ago(s['since'])}" +
+                            (dim("  (this session)") if s["kind"] == "self" else "") for s in working])
+        section("Quiet", [f"{s['name'].ljust(w)}  idle {ago(s.get('t_text') or s['since'])}" for s in quiet])
+    else:
+        bits = []
+        if working:
+            bits.append(f"working: {', '.join(s['name'] for s in working)}")
+        if quiet:
+            bits.append(f"{len(quiet)} quiet")
+        if lsf:
+            bits.append(f"LSF {lsf[1]} running, {lsf[2]} pending")
+        if elsewhere:
+            bits.append(f"{elsewhere} session(s) on other machines not checked")
+        if bits:
+            print("\n" + dim("; ".join(bits) + "   (inbox -a for all)"))
+    print()
+    if stale_n:
+        nexts.append(f"the {stale_n} question(s) older than 3 days: answer or close those sessions")
+    if nexts:
+        print(bold("Next: ") + "   ".join(f"{i}) {t}" for i, t in enumerate(nexts[:3], 1)))
+    else:
+        print(green("Nothing is waiting on you."))
+
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    main()

@@ -84,6 +84,15 @@ then prints the exact commands in the order to run them. `relcheck -V 0.4.0` pla
 `-w DIR` drafts a bioconda recipe (with the source tarball's sha256 once the tag is pushed), and
 `-n NAME` tries another bioconda name. It only reads; you run the commands.
 
+**`inbox`** is for keeping up with many Claude Code sessions at once. It reads the end of each
+session's transcript on this machine (only reads; nothing is sent to them) and says which are waiting
+on you: an open permission prompt, or a question in the last reply, which it shows. It also lists
+replies you haven't read and sessions whose last message from you got no reply. To that it adds your
+LSF jobs that failed (killed ones are grouped separately), cron failures and pending pushes (if you
+use `chores`), projects in a project hub blocked on you (if you keep one), GitHub pull requests that
+request your review (if `gh` is set up), and a nearly full `/tmp`. It ends with a short "Next" list.
+`inbox -a` adds working and quiet sessions, and `--no-net` skips GitHub.
+
 **`cspace`** is for people who run Claude Code on shared machines. Claude Code keeps every session's
 temp files and scratchpad in `/tmp/claude-UID`. That is the node's local `/tmp`, shared with everyone
 on it, and big build folders and test data pile up there. `cspace` shows how full `/tmp` is and how
@@ -252,6 +261,7 @@ farm's head nodes.
 | `tol` | Python 3; access to the Sanger ToL data tree |
 | `relcheck` | Python 3, git, internet access; `cargo` for Rust repos; `gh` and `dist` (cargo-dist) to run the steps it prints |
 | `cspace` | Python 3; `lfs` for the Lustre quota line (optional) |
+| `inbox` | Python 3; optional: LSF (`bjobs`), `gh` (or `GH=/path/to/gh`), `chores`, a hub in `~/hub` or `$HUB_DIR` |
 
 ## Other LSF sites
 

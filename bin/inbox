@@ -19,6 +19,8 @@ Then, when the tools are there:
   - gh: open pull requests that request your review, or mention you, updated in the last 14 days
     (cached for 15 minutes).
   - /tmp on this machine when it is 85% full or more.
+  - zrecent (if installed): a frozen zellij server (every zellij attach/ls/action hangs on it), or an
+    old one whose socket was moved aside and that still runs.
 Nothing is sent to the sessions; transcripts are only read. Run it in your own shell: inside a
 sandbox it cannot see which sessions are alive.
 """
@@ -303,6 +305,26 @@ def tmp_full():
         return None
 
 
+def zellij_frozen():
+    """Frozen zellij servers (zrecent's watcher flags them) and old ones moved aside but still running.
+    Quietly nothing when zrecent isn't installed."""
+    zr = shutil.which("zrecent") or os.path.join(HOME, ".local", "bin", "zrecent")
+    rc, out = run([zr, "frozen", "--tsv"], timeout=10)
+    rows = []
+    for line in out.splitlines():
+        p = line.split("\t")
+        if len(p) < 3:
+            continue
+        kind, name, pid = p[:3]
+        if kind == "frozen":
+            rows.append(red(f"zellij session {name} is frozen") + f" (server pid {pid}): zellij attach, ls and "
+                        "action hang until its socket is moved aside or it is killed; zrecent frozen says how")
+        elif kind == "aside":
+            rows.append(f"zellij session {name}: its old server (pid {pid}) was moved aside and still runs; "
+                        "kill it once its panes' work is done (zrecent frozen)")
+    return rows
+
+
 # ---------- report ----------
 def main():
     a = sys.argv[1:]
@@ -382,9 +404,12 @@ def main():
     rev += [t for k, t in chores if k == "push"]
     section("Reviews and pushes", rev)
 
+    machine = zellij_frozen()
     pct = tmp_full()
     if pct:
-        section("Machine", [red(f"/tmp on {HOST} is {pct:.0f}% full") + " (cspace shows what is yours)"])
+        machine.append(red(f"/tmp on {HOST} is {pct:.0f}% full") + " (cspace shows what is yours)")
+    if machine:
+        section("Machine", machine)
 
     working = [s for s in ss if s["kind"] in ("working", "self")]
     quiet = [s for s in ss if s["kind"] == "quiet"]

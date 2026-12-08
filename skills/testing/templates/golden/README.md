@@ -27,3 +27,7 @@ NAME=tool ./check.sh bin/tool_new s          # checkpoints: also prints the timi
 - Run long sweeps on real data as an LSF array instead (see SKILL.md §1.6).
 - If a difference is intended, show it to the user first, then update `base_*` in a commit of its own.
 - Add a normalisation to `NORMALISE` in compare.py only with its reason.
+- mm* tools write a provenance line (mmio) into output files, including run.sh's `stdout`.
+  compare.py drops those lines (`PROVENANCE`; `--keep-provenance` compares them). Run cases with
+  compressed or binary outputs (.gz, BAM, CRAM) with `MM_NO_PROVENANCE=1`, since the line inside
+  them can't be dropped, and add a tool to `MM_TOOLS` when it adopts mmio.

@@ -1,4 +1,4 @@
-"""compare.py A B [case ...] [--times]
+"""compare.py A B [case ...] [--times] [--keep-provenance]
 
 Byte-compare every case dir in A with the same case in B: stdout, stderr, exit and every output
 file. The set of files written must match too. Exits 1 on any difference, printing each one with
@@ -7,6 +7,12 @@ files run.sh writes.
 
 Normalise ONLY things that are expected to differ, each named here with the reason. Keep this list
 short and specific: a broad regex hides real changes.
+
+mm* provenance (mmio, /software/team301/mmio/docs/CONVENTIONS.md): mm* tools write a record line
+into output files, and run.sh's stdout is such a file. It holds the build's version and git commit
+(and absolute input paths), so it always differs between builds: PROVENANCE drops those lines and
+the mm* tools' own SAM @PG lines. --keep-provenance compares them too. Inside compressed or binary
+outputs (.gz, BAM, CRAM) the lines can't be dropped: run those cases with MM_NO_PROVENANCE=1.
 """
 import os, re, sys
 
@@ -17,12 +23,21 @@ NORMALISE = [
     # (r"\.log$", rb"Date: [^\n]*", b"Date: X", "run date in log files"),
     # (r"\.json$", rb'"version": "[^"]*"', b'"version": "X"', "version string, when comparing two releases"),
 ]
+# The tools that write mmio records (PN of their @PG lines); add a tool here when it adopts mmio.
+MM_TOOLS = rb"mmft|mmst|mmkt|mmat|mmbt|mmhm|mm-io"
+PROVENANCE = [
+    (r"", rb"(?m)^(?:#mm |##mm=|@CO\tmm )[^\n]*(?:\n|\Z)", b"",
+     "mm* provenance record (#mm table/GFF3 line, ##mm= VCF line, @CO mm SAM line): version and git differ"),
+    (r"", rb"(?m)^@PG\t[^\n]*?\tPN:(?:" + MM_TOOLS + rb")(?=[\t\n]|\Z)[^\n]*(?:\n|\Z)", b"",
+     "an mm* tool's own SAM @PG line: VN differs between builds"),
+]
+KEEP_PROVENANCE = "--keep-provenance" in sys.argv
 UNORDERED_LINES = {}      # {case: "why"}  stderr/stdout of these cases compared as sorted lines
 UNORDERED_FASTA = ()      # file suffixes whose FASTA records are written in nondeterministic order
 
 
 def norm(case, path, data):
-    for fre, pat, rep, _ in NORMALISE:
+    for fre, pat, rep, _ in NORMALISE + ([] if KEEP_PROVENANCE else PROVENANCE):
         if re.search(fre, path):
             data = re.sub(pat, rep, data)
     if path.endswith(UNORDERED_FASTA):
@@ -55,7 +70,7 @@ def times(A, B, cases):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--times"]
+    args = [a for a in sys.argv[1:] if a not in ("--times", "--keep-provenance")]
     A, B, only = args[0], args[1], set(args[2:])
     cases = sorted(c for c in os.listdir(A) if os.path.isdir(os.path.join(A, c)) and not c.startswith(".")
                    and (not only or c in only))

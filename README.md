@@ -3,8 +3,9 @@
 Small terminal tools for working on the LSF farm over ssh. They are
 plain bash and Python 3 scripts (standard library only), they call no web services (except
 `relcheck`, which looks things up on crates.io, GitHub and bioconda, with no login needed), and they
-only read: none kills, moves or deletes anything. The one exception is `bq`, which submits the job
-you give it.
+only read: none kills, moves or deletes anything. The exceptions are `bq`, which submits the job
+you give it, `cspace clean`, which deletes old temp files after showing them and asking, and `hub`,
+which writes only to its own git repo.
 
 The most useful one is probably **the jobs picker, `bjpick`**: a pop-up list of your jobs where the
 highlighted job shows a live card (time against its limit, memory and CPU against what it asked for,
@@ -104,6 +105,17 @@ shows everything first and asks; `--dry` prints the `rm` commands. To move Claud
 `/tmp` for good, export `CLAUDE_CODE_TMPDIR=/a/dir/of/yours` (mode 0700, e.g. on Lustre) in your shell
 profile. New sessions then use it, and `cspace` looks there too, showing your group's file-count quota
 on Lustre. `cspace hook` is a Claude Code SessionStart hook that warns when `/tmp` is 85% full.
+
+**`hub`** is a project hub for people who run Claude Code sessions in many projects. It is a git repo
+(`~/hub`, or `$HUB_DIR`; create it with `hub init`) holding one short status file per project (goal,
+where it stands, next steps, what it is blocked on, what other projects could use) and notes passed
+between projects. Each project's Claude sessions keep its file current (the `hub` skill below says
+how), so `hub` alone prints a digest of everything, `hub -1` one line per project, and `hub changes 7`
+the week's changes. A session that finds something another project should know leaves a note with
+`hub note TARGET "..."`. `hub hook`, run as a Claude Code hook, tells each session about its project's
+file and the notes waiting for it, and pushes new commits to a GitHub copy if the hub has one. Make
+that copy a private repo: it holds unpublished work. Its issues then show up in the digest, grouped
+by project.
 
 ## Examples
 
@@ -262,6 +274,7 @@ farm's head nodes.
 | `relcheck` | Python 3, git, internet access; `cargo` for Rust repos; `gh` and `dist` (cargo-dist) to run the steps it prints |
 | `cspace` | Python 3; `lfs` for the Lustre quota line (optional) |
 | `inbox` | Python 3; optional: LSF (`bjobs`), `gh` (or `GH=/path/to/gh`), `chores`, a hub in `~/hub` or `$HUB_DIR` |
+| `hub` | Python 3.8+, git; optional: `gh` (or `GH=/path/to/gh`) for a GitHub copy's issues |
 
 ## Other LSF sites
 
@@ -300,6 +313,22 @@ looks like a result, a gate that can't fail, and scratch files filling `/tmp` or
 file-count quota. `skills/testing/templates/` has a ready golden harness (`run.sh`, `compare.py`,
 `check.sh`) and fuzz scripts (`lsf_run.sh`, `snapshot.sh`, `fuzz_diff.sh`). They are plain shell
 and Python, usable without Claude.
+
+**`release-setup`** makes a repo release-ready, once, before its first release: a CHANGELOG.md, and
+for a Rust tool a cargo-dist (0.34) GitHub workflow that builds binaries for macOS, Linux and Windows
+when a version tag is pushed. Rust libraries and Python packages get source-only releases, and a CI
+test workflow (`templates/ci.yml`) is optional. It carries the traps that broke real releases: `dist
+init` adding unwanted targets, a missing `repository` field, libdeflate failing under MSVC, a tag
+pushed together with the workflow starting no run, and old cargo-dist pins whose runners no longer
+exist.
+
+**`release`** cuts a version: it runs `relcheck`, bumps the version, writes the CHANGELOG entry, builds
+and tests as an LSF job, then tags, publishes to crates.io from a clean clone of the tag, and handles
+bioconda (usually the bot's PR). It asks before every step that publishes.
+
+**`hub`** tells Claude sessions how to keep the project hub (see `hub` above): when to update a
+project's file and how to keep it short and current, how to leave notes for other projects, and what
+to do with notes waiting for this one. It ends with the setup (`hub init` and the hooks).
 
 ## Optional: zellij
 

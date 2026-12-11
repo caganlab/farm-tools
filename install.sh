@@ -7,8 +7,8 @@
 #   --zellij               optional extra: also set up for zellij (links zbig and zpick, puts the
 #                          zswitch plugin in ~/.config/zellij/plugins; with --deps also downloads
 #                          zellij if you don't have it). Flags combine: --deps --zellij
-#   --claude               optional extra: also link the Claude Code skills in skills/ (testing)
-#                          into ~/.claude/skills, so Claude sessions can load them
+#   --claude               optional extra: also link the Claude Code skills in skills/ (testing,
+#                          release-setup, release, hub) into ~/.claude/skills
 #
 # Links, not copies, so `git pull` in this directory updates the tools. Existing files in $PREFIX
 # with the same name are never overwritten (you're told instead). Undo: ./install.sh --uninstall

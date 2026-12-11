@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""hub — what every project is doing, in one place (~/hub, a local git repo).
+
+  hub init                create the hub ($HUB_DIR, default ~/hub): projects/, notes/, a template, git
+  hub                     digest: each project's state, next step, blockers, waiting notes
+  hub -1                  one line per project: its next step (or blocker), notes waiting
+  hub show [NAME]         one project's file plus the notes waiting for it (default: this project's)
+  hub changes [DAYS]      what changed in the hub in the last DAYS days (default 7)
+  hub note [--from NAME] TARGET TEXT
+                          leave a note for another project (signed with this project's name)
+  hub notes [NAME]        the notes waiting for a project (default: this project's)
+  hub here                the hub name of this project
+  hub new [NAME]          start this project's file from the template
+  hub save [NAME] [MSG]   commit this project's file and its notes (after editing them); warns
+                          when the file is over 45 lines
+  hub path [NAME]         path of the project's file
+  hub push                push to the hub's GitHub copy now (normally automatic, see below)
+  hub issues [NAME]       open GitHub issues, grouped by project (or one project's)
+  hub hook                (for Claude Code hooks) at session start: the hub file and waiting notes;
+                          before later prompts: only notes that arrived since. On every hook
+                          event (start, prompt, end of turn) it pushes new commits to GitHub in
+                          the background, since hooks can reach GitHub and sessions' sandboxes can't
+
+GitHub copy (optional): give the hub repo a remote named origin (make it a PRIVATE repo: it holds
+unpublished work) and the hooks push new commits to it. The local copy is the master: edit files
+here, use GitHub for issues. If a push fails (e.g. the file was edited on GitHub), `hub` says so.
+Issues belong to a project by label (the project's name; hub creates a label for every project)
+or by a title starting "NAME:" or "[NAME]". They are cached in ~/.cache/hub/issues.json, refreshed
+by the hooks and by `hub` itself when older than 10 minutes.
+
+"This project" is the one the Claude session started in (from ~/.claude/sessions/$CLAUDE_PID.json),
+so it stays right after the session's shell has cd'd elsewhere; outside Claude it's the current dir's.
+Each project's file is written by its own Claude sessions (the `hub` skill says how). Live state
+(jobs, git status) is not the hub's job: the files say where a project stands and what's next.
+Hooks, in ~/.claude/settings.json: `hub hook` on SessionStart, UserPromptSubmit and Stop.
+"""
+import datetime, glob, hashlib, json, os, re, shutil, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+HUB = os.environ.get("HUB_DIR", os.path.join(HOME, "hub"))
+PROJ, NOTES = os.path.join(HUB, "projects"), os.path.join(HUB, "notes")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), "hub")
+SEEN = os.path.join(CACHE, "seen.tsv")        # sessions that heard the old (once-only) hook
+HEARD = os.path.join(CACHE, "heard")          # one file per session: its project, then the notes it heard
+PUSHLOG, PUSHSTAT, PUSHLOCK = (os.path.join(CACHE, f) for f in ("push.log", "push.status", "push.lock"))
+ISSUES, ISSUELOCK = os.path.join(CACHE, "issues.json"), os.path.join(CACHE, "issues.lock")
+FRESH = 600                                   # seconds before the issue cache is refreshed
+GH = os.environ.get("GH") or shutil.which("gh") or "gh"
+SELF = os.path.abspath(__file__)
+LONG = 45                                     # lines; the skill asks for about 40
+TODAY = datetime.date.today().isoformat()
+TTY = sys.stdout.isatty()
+def c(t, code): return f"\033[{code}m{t}\033[0m" if TTY else str(t)
+bold, dim = (lambda t: c(t, "1")), (lambda t: c(t, "2"))
+yellow, cyan = (lambda t: c(t, "33")), (lambda t: c(t, "36"))
+
+
+def git(*a, check=False):
+    r = subprocess.run(["git", "-C", HUB, *a], capture_output=True, text=True)
+    if check and r.returncode:
+        sys.exit(f"hub: git {' '.join(a)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def git_root(d):
+    r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else d
+
+
+def in_git(d):
+    return subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True).returncode == 0
+
+
+def parse(path):
+    txt = open(path).read()
+    fm, body = {}, txt
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", txt, re.S)
+    if m:
+        for line in m.group(1).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                fm[k.strip()] = v.strip()
+        body = m.group(2)
+    secs, cur = {}, None
+    for line in body.splitlines():
+        h = re.match(r"^##\s+(.*)", line)
+        if h:
+            cur = h.group(1).strip().lower(); secs[cur] = []
+        elif cur is not None:
+            secs[cur].append(line)
+        elif line.startswith("# "):
+            fm.setdefault("title", line[2:].strip())
+    secs = {k: "\n".join(v).strip() for k, v in secs.items()}
+    return fm, secs
+
+
+def all_projects():
+    out = {}
+    for p in sorted(glob.glob(os.path.join(PROJ, "*.md"))):
+        fm, secs = parse(p)
+        name = os.path.basename(p)[:-3]
+        out[name] = {"path": p, "fm": fm, "secs": secs, "dir": fm.get("dir", "")}
+    return out
+
+
+def session_dir():
+    """Where this Claude session started, which is its project, not wherever its shell has cd'd to.
+    Outside Claude (no CLAUDE_PID), the current directory."""
+    pid = os.environ.get("CLAUDE_PID", "")
+    if pid.isdigit():
+        try:
+            d = json.load(open(os.path.join(HOME, ".claude", "sessions", pid + ".json"))).get("cwd")
+            if d and os.path.isdir(d):
+                return d
+        except (OSError, ValueError):
+            pass
+    return os.getcwd()
+
+
+def session_cwd(sid):
+    """The directory the session with this id started in, from Claude's session records."""
+    for f in glob.glob(os.path.join(HOME, ".claude", "sessions", "*.json")):
+        try:
+            i = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        if i.get("sessionId") == sid and i.get("cwd"):
+            return i["cwd"]
+    return None
+
+
+def name_for(d=None):
+    """Hub name of the project containing d: the file whose dir: matches the git root (or a parent)."""
+    d = os.path.realpath(d or session_dir())
+    root = git_root(d)
+    projs = all_projects()
+    best = None
+    for n, p in projs.items():
+        for pd in [os.path.realpath(os.path.expanduser(x.strip())) for x in p["dir"].split(",") if x.strip()]:
+            if root == pd or d == pd or d.startswith(pd.rstrip("/") + "/"):
+                # ~ covers loose dirs under it (~/.claude/..., ~/scratch) but not other git repos in it
+                if pd != HOME or root == HOME or not in_git(d):
+                    if best is None or len(pd) > len(best[1]):
+                        best = (n, pd)
+    if best:
+        return best[0], True
+    base = "tools" if root == HOME or (d.startswith(HOME + "/") and not in_git(d)) else os.path.basename(root)
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", base), False
+
+
+def pick(arg):
+    if not arg:
+        return name_for()[0]
+    projs = all_projects()
+    if arg in projs:
+        return arg
+    hits = [n for n in projs if arg.lower() in n.lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        sys.exit(f"hub: '{arg}' matches {', '.join(hits)}")
+    return arg
+
+
+def notes_of(name):
+    p = os.path.join(NOTES, name + ".md")
+    if not os.path.exists(p):
+        return []
+    return [l for l in open(p).read().splitlines() if l.startswith("- ")]
+
+
+def key(note_line):
+    return hashlib.sha1(note_line.encode()).hexdigest()[:12]
+
+
+def n_lines(path):
+    try:
+        return sum(1 for _ in open(path))
+    except OSError:
+        return 0
+
+
+def first_line(s, n=110):
+    for line in (s or "").splitlines():
+        line = line.strip().lstrip("-* ").strip()
+        if line and not line.startswith("<!--") and not line.endswith(":"):
+            return line if len(line) <= n else line[: n - 1] + "…"
+    return ""
+
+
+def save(paths, msg):
+    """Commit just these paths; retry if another session holds the index lock."""
+    rel = [os.path.relpath(p, HUB) for p in paths if os.path.exists(p) or git("ls-files", os.path.relpath(p, HUB))]
+    for _ in range(20):
+        git("add", "-A", "--", *rel)
+        r = subprocess.run(["git", "-C", HUB, "commit", "-q", "-m", msg, "--", *rel], capture_output=True, text=True)
+        if r.returncode == 0 or "nothing to commit" in r.stdout + r.stderr or "no changes added" in r.stdout:
+            return True
+        if "index.lock" not in r.stderr:
+            print(r.stderr.strip(), file=sys.stderr); return False
+        time.sleep(0.5)
+    return False
+
+
+def push(wait=False):
+    """Push main to origin (the private GitHub copy) if it is ahead. In the background by default,
+    one push at a time; the outcome goes to push.status (shown by the digest when it failed)."""
+    if "origin" not in git("remote").split():
+        return
+    if not wait and git("rev-parse", "main") == git("rev-parse", "--verify", "-q", "refs/remotes/origin/main"):
+        return                                    # nothing new
+    os.makedirs(CACHE, exist_ok=True)
+    try:
+        if not wait and time.time() - os.path.getmtime(PUSHLOCK) < 120:
+            return                                # another push is running
+    except OSError:
+        pass
+    open(PUSHLOCK, "w").close()
+    q = lambda s: "'" + s.replace("'", "'\\''") + "'"
+    sh = (f"git -C {q(HUB)} push -q origin main >>{q(PUSHLOG)} 2>&1 "
+          f"&& echo \"ok $(date '+%F %T')\" >{q(PUSHSTAT)} "
+          f"|| {{ echo \"failed $(date '+%F %T')\" >{q(PUSHSTAT)}; tail -5 {q(PUSHLOG)} >&2; }}; rm -f {q(PUSHLOCK)}")
+    if wait:
+        r = subprocess.run(["bash", "-c", sh])
+        print("pushed to GitHub" if r.returncode == 0 else f"hub: push failed (log: {PUSHLOG})")
+    else:
+        subprocess.Popen(["bash", "-c", sh], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def push_failed():
+    try:
+        return open(PUSHSTAT).read().startswith("failed")
+    except OSError:
+        return False
+
+
+# ---------- GitHub issues ----------
+def gh_repo():
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", git("remote", "get-url", "origin"))
+    return m.group(1) if m else None
+
+
+def gh(args, timeout):
+    try:
+        r = subprocess.run([GH, *args], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def fetch_issues(timeout=20, labels=True):
+    """Open issues into the cache; with labels=True also give every project a label on GitHub."""
+    repo = gh_repo()
+    if not repo:
+        return False
+    out = gh(["issue", "list", "-R", repo, "--state", "open", "--limit", "500",
+              "--json", "number,title,labels,url,updatedAt"], timeout)
+    if out is None:
+        return False
+    os.makedirs(CACHE, exist_ok=True)
+    tmp = f"{ISSUES}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump({"repo": repo, "fetched": time.time(), "issues": json.loads(out)}, f)
+    os.replace(tmp, ISSUES)
+    if labels:
+        have = gh(["label", "list", "-R", repo, "--limit", "500", "--json", "name"], timeout)
+        if have is not None:
+            have = {l["name"].lower() for l in json.loads(have)}
+            for n in all_projects():
+                if n.lower() not in have:
+                    gh(["label", "create", n, "-R", repo, "--color", "c5def5",
+                        "--description", "hub project"], timeout)
+    return True
+
+
+def issue_cache():
+    try:
+        return json.load(open(ISSUES))
+    except (OSError, ValueError):
+        return None
+
+
+def refresh_issues(background):
+    """Refresh the cache when older than FRESH: in the background (hooks) or here and now, briefly."""
+    if "origin" not in git("remote").split():
+        return
+    c = issue_cache()
+    if c and time.time() - c.get("fetched", 0) < FRESH:
+        return
+    try:
+        if time.time() - os.path.getmtime(ISSUELOCK) < 120:
+            return                                # a refresh is already running
+    except OSError:
+        pass
+    if background:
+        subprocess.Popen([sys.executable, SELF, "__issues"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        fetch_issues(timeout=8, labels=False)
+
+
+def issues_by_project(projs):
+    """{project: [issue, ...]}, plus the issues that match no project."""
+    c = issue_cache() or {}
+    lower = {n.lower(): n for n in projs}
+    by, loose = {}, []
+    for i in c.get("issues", []):
+        hit = {lower[l["name"].lower()] for l in i.get("labels", []) if l["name"].lower() in lower}
+        if not hit:
+            m = re.match(r"\s*(?:\[([^\]]+)\]|([A-Za-z0-9_.-]+)\s*:)", i.get("title", ""))
+            name = (m.group(1) or m.group(2)).strip().lower() if m else ""
+            if name in lower:
+                hit = {lower[name]}
+        for n in hit:
+            by.setdefault(n, []).append(i)
+        if not hit:
+            loose.append(i)
+    for v in by.values():
+        v.sort(key=lambda i: i.get("number", 0))
+    return by, loose
+
+
+def issues_line(iss, n=110):
+    s = " · ".join(f"#{i['number']} {i['title']}" for i in iss)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def issues_age():
+    """A dim note when the issue list is old or missing (empty when it's fresh)."""
+    if "origin" not in git("remote").split():
+        return ""
+    c = issue_cache()
+    if not c:
+        return dim("(GitHub issues: not fetched yet; no network here?)")
+    age = time.time() - c.get("fetched", 0)
+    if age < 1800:
+        return ""
+    return dim(f"(GitHub issues as of {ago(age)} ago)")
+
+
+def ago(s):
+    s = int(s)
+    return f"{s // 60}m" if s < 3600 else f"{s // 3600}h" if s < 86400 else f"{s // 86400}d"
+
+
+# ---------- commands ----------
+def digest(short=False):
+    projs = all_projects()
+    if not projs:
+        print(f"hub: no projects yet in {PROJ}"); return
+    if push_failed():
+        print(yellow(f"GitHub copy is behind: the last push failed (log: {PUSHLOG}). If a file was edited on "
+                     "GitHub, bring that change into ~/hub by hand, then `hub push`.\n"))
+    refresh_issues(background=False)
+    by, loose = issues_by_project(projs)
+    order = sorted(projs, key=lambda n: projs[n]["fm"].get("updated", ""), reverse=True)
+    w = max(len(n) for n in order)
+    for n in order:
+        p = projs[n]; s = p["secs"]
+        upd = p["fm"].get("updated", "?")
+        nn, ni = len(notes_of(n)), len(by.get(n, []))
+        flag = yellow(f"  {nn} note{'s' * (nn > 1)} waiting") if nn else ""
+        flag += cyan(f"  {ni} issue{'s' * (ni > 1)}") if ni else ""
+        if short:
+            b = first_line(s.get("blocked on"), 90)
+            blocked = b and not re.match(r"^(nothing|none|unknown|-|n/a)\b", b, re.I)
+            what = (yellow("blocked: ") + b) if blocked else ("next: " + first_line(s.get("next"), 90))
+            print(f"{bold(n.ljust(w))}  {dim(upd[5:])}  {what}{flag}")
+            continue
+        print(f"{bold(n.ljust(w))}  {dim(upd)}{flag}")
+        title = p["fm"].get("title", "")
+        if ":" in title:
+            print("  " + dim(title.split(":", 1)[1].strip()))
+        if first_line(s.get("now")):
+            print("  now:     " + first_line(s.get("now")))
+        if first_line(s.get("next")):
+            print("  next:    " + first_line(s.get("next")))
+        b = first_line(s.get("blocked on"))
+        if b and not re.match(r"^(nothing|none|-|n/a)\.?$", b, re.I):
+            print("  " + yellow("blocked: ") + b)
+        if by.get(n):
+            print("  " + cyan("issues:  ") + issues_line(by[n]))
+    orphans = [os.path.basename(p)[:-3] for p in glob.glob(os.path.join(NOTES, "*.md"))
+               if os.path.basename(p)[:-3] not in projs and notes_of(os.path.basename(p)[:-3])]
+    if orphans:
+        print(yellow("\nnotes for projects with no hub file yet: ") + ", ".join(orphans))
+    if loose:
+        print(cyan("\nGitHub issues with no project") + dim(" (give them a project's label)") + cyan(":"))
+        for i in loose:
+            print(f"  #{i['number']} {i['title']}")
+    if issues_age():
+        print("\n" + issues_age())
+
+
+def show(name):
+    p = os.path.join(PROJ, name + ".md")
+    if os.path.exists(p):
+        print(open(p).read().rstrip())
+    else:
+        print(f"hub: no file for '{name}' yet (hub new {name})")
+    ns = notes_of(name)
+    if ns:
+        print("\n" + bold(f"Notes waiting for {name}") + dim(f"  ({os.path.join(NOTES, name + '.md')})"))
+        for l in ns:
+            print(l)
+    refresh_issues(background=False)
+    iss = issues_by_project(all_projects())[0].get(name, [])
+    if iss:
+        print("\n" + bold(f"Open GitHub issues for {name}"))
+        for i in iss:
+            print(f"- #{i['number']} {i['title']}  {dim(i.get('url', ''))}")
+
+
+def issues_cmd(name=None):
+    refresh_issues(background=False)
+    projs = all_projects()
+    by, loose = issues_by_project(projs)
+    if issue_cache() is None:
+        print(issues_age() or "no GitHub remote"); return
+    groups = [(name, by.get(name, []))] if name else sorted(by.items()) + ([("(no project)", loose)] if loose else [])
+    if not any(g for _, g in groups):
+        print(f"no open issues{' for ' + name if name else ''}")
+    for n, iss in groups:
+        if iss:
+            print(bold(n))
+            for i in iss:
+                print(f"  #{i['number']} {i['title']}  {dim(i.get('url', ''))}")
+    if issues_age():
+        print(issues_age())
+
+
+def changes(days):
+    out = git("log", f"--since={days} days ago", "--format=%ad\t%s", "--date=short", "--name-only")
+    if not out:
+        print(f"no hub changes in the last {days} days"); return
+    print(out)
+
+
+def note(target, text, src=None):
+    projs = all_projects()
+    t = pick(target)
+    if t not in projs:
+        print(f"hub: warning: no project file named '{t}' (known: {', '.join(projs)}); keeping the note anyway",
+              file=sys.stderr)
+    src = src or name_for()[0]
+    os.makedirs(NOTES, exist_ok=True)
+    p = os.path.join(NOTES, t + ".md")
+    new = not os.path.exists(p)
+    with open(p, "a") as f:
+        if new:
+            f.write(f"# Notes for {t}\n\nFrom other projects. Act on them, then delete them (`hub save`).\n\n")
+        f.write(f"- {TODAY} from {src}: {' '.join(text.split())}\n")
+    save([p], f"note {src} -> {t}")
+    print(f"noted for {t}: {p}")
+
+
+def new(name):
+    p = os.path.join(PROJ, name + ".md")
+    if os.path.exists(p):
+        sys.exit(f"hub: {p} exists")
+    root = git_root(session_dir())
+    t = open(os.path.join(HUB, "TEMPLATE.md")).read()
+    t = t.replace("NAME", name).replace("DIR", root).replace("DATE", TODAY)
+    open(p, "w").write(t)
+    print(p)
+
+
+def hook():
+    """SessionStart / UserPromptSubmit hook.
+    At session start: this project's hub file and the notes waiting for it. Before each later prompt: only
+    notes that arrived since the session last heard (silent otherwise). Sessions that started before the
+    hub existed hear the full message at their first prompt."""
+    try:
+        ev = json.load(sys.stdin)
+    except Exception:
+        ev = {}
+    sid, event = ev.get("session_id", ""), ev.get("hook_event_name", "")
+    try:
+        push()                                    # mirror new commits to GitHub (background)
+        refresh_issues(background=True)           # and keep the issue list fresh
+    except Exception:
+        pass
+    if event not in ("SessionStart", "UserPromptSubmit"):
+        return                                    # Stop etc.: only the push
+    rec = os.path.join(HEARD, re.sub(r"[^A-Za-z0-9-]", "", sid)) if sid else None
+    if event == "UserPromptSubmit" and rec and os.path.exists(rec):
+        got = open(rec).read().splitlines()
+        if not got:
+            return
+        name, heard = got[0], set(got[1:])
+        fresh = [l for l in notes_of(name) if key(l) not in heard]
+        if fresh:
+            print(f"[hub] {len(fresh)} new note(s) for '{name}' arrived from other projects during this session "
+                  f"(act on them where relevant, then delete them from {os.path.join(NOTES, name + '.md')} "
+                  "and `hub save`):")
+            print("\n".join(fresh[:10]))
+            with open(rec, "a") as f:
+                f.write("".join(key(l) + "\n" for l in fresh))
+        return
+
+    # first time this session is heard of: at its start, or a session older than this version of the hook
+    start = event == "SessionStart"
+    cwd = (ev.get("cwd") if start else (session_cwd(sid) or ev.get("cwd"))) or os.getcwd()
+    name, known = name_for(cwd)
+    ns = notes_of(name)
+    if rec:
+        os.makedirs(HEARD, exist_ok=True)
+        with open(rec, "w") as f:
+            f.write(name + "\n" + "".join(key(l) + "\n" for l in ns))
+        if start:   # forget sessions not heard from in 60 days
+            for old in glob.glob(os.path.join(HEARD, "*")):
+                try:
+                    if time.time() - os.path.getmtime(old) > 60 * 86400:
+                        os.remove(old)
+                except OSError:
+                    pass
+    legacy = not start and os.path.exists(SEEN) and sid in open(SEEN).read().split()
+    if legacy:      # heard the intro from the old once-only hook; may have missed notes left since
+        if ns:
+            print(f"[hub] Notes waiting for '{name}' (some may have arrived since this session started; act on "
+                  f"them where relevant, then delete them from {os.path.join(NOTES, name + '.md')} and `hub save`):")
+            print("\n".join(ns[:10]))
+        return
+    lines = [f"[hub] This project is '{name}' in the user's project hub (~/hub)."]
+    if known:
+        p = all_projects()[name]
+        lines.append(f"Its status file is {p['path']} (updated {p['fm'].get('updated', '?')}); read it when you need "
+                     "the project's context, and update it per the `hub` skill when something meaningful changes.")
+        n = n_lines(p["path"])
+        if n > LONG:
+            lines.append(f"It is {n} lines, over the ~40 the hub asks for: next time you update it, replace stale "
+                         "lines and move detail into the repo rather than adding more.")
+    else:
+        lines.append(f"It has no hub file yet: when this session has done meaningful work, create one with "
+                     f"`hub new {name}` and fill it in (see the `hub` skill).")
+    if ns:
+        lines.append(f"{len(ns)} note(s) from other projects are waiting for it (act on them where relevant, then "
+                     f"delete them from {os.path.join(NOTES, name + '.md')} and `hub save`):")
+        lines += ns[:10]
+    print("\n".join(lines))
+
+
+TEMPLATE = """---
+name: NAME
+dir: DIR
+updated: DATE
+---
+# NAME: one line on what this project is
+
+## Goal
+What it is for, and what "done" looks like (paper, release, dataset...).
+
+## Now
+Where it stands: results so far with exact numbers and paths, what was last finished.
+
+## Next
+The next 1-3 concrete steps.
+
+## Blocked on
+Waiting for jobs, data, a decision by the user, another project. "Nothing" if nothing.
+
+## Useful elsewhere
+Findings, tools, data or pitfalls other projects could use; name which projects where you can.
+
+## Links
+Repo, main outputs, reports, papers.
+"""
+
+
+def init():
+    """Create the hub: projects/, notes/, TEMPLATE.md, a README and a git repo. Never overwrites."""
+    if os.path.isdir(os.path.join(HUB, "projects")):
+        print(f"hub: {HUB} already exists"); return
+    for d in (PROJ, NOTES):
+        os.makedirs(d, exist_ok=True)
+    for name, text in (("TEMPLATE.md", TEMPLATE),
+                       ("README.md", "# hub\n\nOne status file per project (`projects/<name>.md`) and notes "
+                                     "between projects (`notes/<name>.md`), kept by Claude sessions with "
+                                     "the `hub` skill. `hub -h` lists the commands.\n")):
+        p = os.path.join(HUB, name)
+        if not os.path.exists(p):
+            open(p, "w").write(text)
+    for d in (PROJ, NOTES):
+        open(os.path.join(d, ".gitkeep"), "a").close()
+    if not os.path.isdir(os.path.join(HUB, ".git")):
+        subprocess.run(["git", "-C", HUB, "init", "-q"], check=False)
+        git("add", "-A")
+        subprocess.run(["git", "-C", HUB, "commit", "-q", "-m", "Start the hub"], capture_output=True)
+    print(f"created {HUB}. Next: in a project, `hub new`; add `hub hook` to your Claude Code hooks.")
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else ""
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip()); return
+    if cmd == "init":
+        init(); return
+    if not os.path.isdir(HUB):
+        sys.exit(f"hub: {HUB} doesn't exist (create it with `hub init`)")
+    if cmd == "":
+        digest()
+    elif cmd == "-1":
+        digest(short=True)
+    elif cmd == "show":
+        show(pick(a[1] if len(a) > 1 else None))
+    elif cmd == "changes":
+        changes(int(a[1]) if len(a) > 1 else 7)
+    elif cmd == "note":
+        src = None
+        if len(a) > 2 and a[1] == "--from":
+            src, a = a[2], a[:1] + a[3:]
+        elif len(a) > 1 and a[1].startswith("--from="):
+            src, a = a[1].split("=", 1)[1], a[:1] + a[2:]
+        if len(a) < 3:
+            sys.exit("usage: hub note [--from NAME] TARGET TEXT")
+        note(a[1], " ".join(a[2:]), src)
+    elif cmd == "notes":
+        n = pick(a[1] if len(a) > 1 else None)
+        ns = notes_of(n)
+        print("\n".join(ns) if ns else f"no notes waiting for {n}")
+    elif cmd == "here":
+        n, known = name_for()
+        print(n if known else f"{n} (no hub file yet: hub new {n})")
+    elif cmd == "new":
+        new(a[1] if len(a) > 1 else name_for()[0])
+    elif cmd == "path":
+        print(os.path.join(PROJ, pick(a[1] if len(a) > 1 else None) + ".md"))
+    elif cmd == "save":
+        n = pick(a[1] if len(a) > 1 else None)
+        msg = " ".join(a[2:]) or f"{n}: update"
+        p = os.path.join(PROJ, n + ".md")
+        changed = subprocess.run(["git", "-C", HUB, "diff", "--quiet", "HEAD", "--", p]).returncode != 0 or \
+            not git("ls-files", p)
+        if os.path.exists(p) and changed:   # keep `updated:` current when the file itself changed
+            t = open(p).read()
+            t2 = re.sub(r"^updated:.*$", f"updated: {TODAY}", t, count=1, flags=re.M)
+            if t2 != t:
+                open(p, "w").write(t2)
+        ok = save([p, os.path.join(NOTES, n + ".md")], msg)
+        print(("saved " if ok else "hub: could not commit ") + n, flush=True)
+        ln = n_lines(p)
+        if ln > LONG:
+            print(f"hub: {n}.md is {ln} lines; the hub asks for about 40. Tighten it now: replace stale lines in "
+                  "Now/Next instead of adding below them, and move detail into the repo (git keeps the old "
+                  "version). Then `hub save` again.", file=sys.stderr)
+    elif cmd == "push":
+        push(wait=True)
+    elif cmd == "issues":
+        issues_cmd(pick(a[1]) if len(a) > 1 else None)
+    elif cmd == "__issues":                       # background refresh started by the hook
+        os.makedirs(CACHE, exist_ok=True)
+        open(ISSUELOCK, "w").close()
+        try:
+            fetch_issues()
+        finally:
+            try:
+                os.remove(ISSUELOCK)
+            except OSError:
+                pass
+    elif cmd == "hook":
+        hook()
+    else:
+        sys.exit(f"hub: unknown command {cmd} (hub -h)")
+
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    main()

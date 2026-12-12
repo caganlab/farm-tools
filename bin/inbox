@@ -18,6 +18,8 @@ Then, when the tools are there:
   - A project hub (~/hub or $HUB_DIR): projects whose "Blocked on" names you.
   - gh: open pull requests that request your review, or mention you, updated in the last 14 days
     (cached for 15 minutes).
+  - cratefam (if installed): crates behind on a sibling crate's newest release (registry data
+    cached for a day).
   - /tmp on this machine when it is 85% full or more.
   - zrecent (if installed): a frozen zellij server (every zellij attach/ls/action hangs on it), or an
     old one whose socket was moved aside and that still runs.
@@ -295,6 +297,14 @@ def gh_reviews(net):
     return uniq
 
 
+def family_stale(net):
+    exe = shutil.which("cratefam") or shutil.which("mmfam")
+    if not exe:
+        return ""
+    rc, out = run([exe, "stale", "--summary", "--max-age", "86400"] + ([] if net else ["--offline"]), timeout=60)
+    return out.strip() if rc == 1 and out.strip() else ""
+
+
 def tmp_full():
     try:
         s = os.statvfs("/tmp")
@@ -331,10 +341,11 @@ def main():
     if a and a[0] in ("-h", "--help", "help"):
         print(__doc__.strip()); return
     show_all, net = "-a" in a, "--no-net" not in a
-    with ThreadPoolExecutor(4) as ex:
+    with ThreadPoolExecutor(5) as ex:
         f_lsf, f_chores, f_gh = ex.submit(lsf_failed), ex.submit(chores_items, net), ex.submit(gh_reviews, net)
+        f_fam = ex.submit(family_stale, net)
         ss, elsewhere, see = sessions()
-        lsf, chores, gh = f_lsf.result(), f_chores.result(), f_gh.result()
+        lsf, chores, gh, fam = f_lsf.result(), f_chores.result(), f_gh.result(), f_fam.result()
     for s in ss:
         s["kind"] = classify(s)
     nexts = []
@@ -403,6 +414,7 @@ def main():
     rev = [f"{cyan(k)}  {why}: {clip(t, 80)}" + dim(f"  {u}") for why, k, t, u in gh]
     rev += [t for k, t in chores if k == "push"]
     section("Reviews and pushes", rev)
+    section("Crates behind (cratefam)", [clip(fam, 200)] if fam else [])
 
     machine = zellij_frozen()
     pct = tmp_full()

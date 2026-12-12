@@ -10,13 +10,17 @@
 
 Env: BIOCONDA_RECIPES = your clone of your bioconda-recipes fork (the steps then use it).
 
+If `cratefam` (farm-tools) is installed and this crate belongs to a family of crates you maintain,
+it also warns when a dependency on a sibling crate is behind that crate's newest release: release
+binaries are built from Cargo.lock, so they would ship the old copy.
+
 Only reads. It never tags, pushes, publishes or opens PRs; it prints the commands for you.
 Rust crates get all three targets; Python packages get GitHub (source release) and bioconda.
 Lookups use public APIs (crates.io, api.github.com, api.anaconda.org); set GH_TOKEN for a
 higher GitHub rate limit. The release tarball is downloaded to compute its sha256 when the tag
 is already on GitHub.
 """
-import argparse, hashlib, json, os, re, subprocess, sys, urllib.error, urllib.request
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, urllib.error, urllib.request
 
 try:
     import tomllib  # 3.11+
@@ -244,6 +248,33 @@ def check_crates(rep, ri, rust, version):
     if not rust["has_lock"]:
         rep.warn("no Cargo.lock committed; bioconda builds with --locked, so commit one")
     return publishable
+
+
+def check_family(rep, root):
+    """Dependencies on sibling crates (cratefam's family): on their newest release?"""
+    exe = shutil.which("cratefam") or shutil.which("mmfam")
+    if not exe:
+        return
+    try:
+        r = subprocess.run([exe, "stale", "--json", "--dir", root] + (["--offline"] if OFFLINE else []),
+                           capture_output=True, text=True, timeout=120)
+        d = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return
+    if not d.get("in_family"):
+        return
+    rep.section("family crates (cratefam)")
+    bad = [s for s in d["stale"] if s["status"] in ("update", "bump")]
+    for s in bad:
+        how = (f"{s['locked']} is locked, {s['latest']} is out" if s["status"] == "update"
+               else f"Cargo.toml asks for \"{s['req']}\", {s['latest']} is out")
+        rep.warn(f"{s['crate']}: {s['dep']} {how}: {s['fix']}")
+    if bad:
+        rep.info("release binaries are built from Cargo.lock: update these before tagging, or ship the old copies knowingly")
+    else:
+        rep.ok("every dependency on a family crate is on its newest release")
+    for e in d.get("errors", [])[:2]:
+        rep.info(f"cratefam registry lookup failed: {e}")
 
 
 def check_github(rep, ri, rust, tag, version):
@@ -633,6 +664,7 @@ def main():
     if "crates" in targets:
         if rust:
             crates_ok = check_crates(rep, ri, rust, version)
+            check_family(rep, root)
         else:
             rep.section("crates.io"); rep.info("not a Rust crate (PyPI would be the equivalent: python -m build && twine upload dist/*)")
     if "github" in targets or "bioconda" in targets:

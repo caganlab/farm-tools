@@ -83,7 +83,26 @@ what is already published where, what blocks a release (a version that wasn't bu
 crates.io won't accept, a name already taken on bioconda by a different tool, no licence file), and
 then prints the exact commands in the order to run them. `relcheck -V 0.4.0` plans a new version,
 `-w DIR` drafts a bioconda recipe (with the source tarball's sha256 once the tag is pushed), and
-`-n NAME` tries another bioconda name. It only reads; you run the commands.
+`-n NAME` tries another bioconda name. It only reads; you run the commands. If you use `cratefam`
+(below), it also warns when the crate's dependency on a sibling crate is behind that crate's newest
+release.
+
+**`cratefam`** is for people who maintain several Rust crates that use one another. It reads each
+repo's Cargo.toml and Cargo.lock and prints the family's dependency graph layer by layer: layer 0
+uses no sibling crate, and each layer uses only layers below it, so that is the order to release
+in. Each dependency is marked against the newest release on crates.io:
+- **ok:** the lock file has it;
+- **update:** Cargo.toml already allows it, and `cargo update -p X` is enough;
+- **bump:** Cargo.toml's requirement excludes it, so it needs an edit, a build and a test.
+
+It also flags a version that is tagged but not on crates.io, and an old second checkout of a crate.
+`cratefam users X -t` lists everything that uses X, directly or not. `cratefam order X` gives what
+to release, in order, after X changes. `cratefam stale` lists only what is behind (exit 1 if
+anything is). `cratefam notes X VERSION` prints `hub note` commands telling each crate that uses X
+about the new version and the fix. `cratefam dot | dot -Tpng -o family.png` draws the graph. The
+repos come from a project hub's `dir:` lines and from `~/.config/cratefam/repos` (one per line,
+globs allowed), or from `-r DIR`. Release binaries are built from Cargo.lock, so an "update" left
+undone ships an old copy of the sibling crate. `inbox` shows a one-line count of crates behind.
 
 **`inbox`** is for keeping up with many Claude Code sessions at once. It reads the end of each
 session's transcript on this machine (only reads; nothing is sent to them) and says which are waiting
@@ -275,6 +294,7 @@ farm's head nodes.
 | `cspace` | Python 3; `lfs` for the Lustre quota line (optional) |
 | `inbox` | Python 3; optional: LSF (`bjobs`), `gh` (or `GH=/path/to/gh`), `chores`, a hub in `~/hub` or `$HUB_DIR` |
 | `hub` | Python 3.8+, git; optional: `gh` (or `GH=/path/to/gh`) for a GitHub copy's issues |
+| `cratefam` | Python 3.11+ (or `tomli`), git, access to index.crates.io (`--offline` uses the cache); Graphviz `dot` for drawing |
 
 ## Other LSF sites
 
@@ -324,7 +344,9 @@ exist.
 
 **`release`** cuts a version: it runs `relcheck`, bumps the version, writes the CHANGELOG entry, builds
 and tests as an LSF job, then tags, publishes to crates.io from a clean clone of the tag, and handles
-bioconda (usually the bot's PR). It asks before every step that publishes.
+bioconda (usually the bot's PR). It asks before every step that publishes. With `cratefam`, it brings
+sibling-crate dependencies up to date first, and afterwards leaves hub notes for the crates that use
+the new release.
 
 **`hub`** tells Claude sessions how to keep the project hub (see `hub` above): when to update a
 project's file and how to keep it short and current, how to leave notes for other projects, and what

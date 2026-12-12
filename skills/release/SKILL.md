@@ -17,6 +17,7 @@ Releases go in a fixed order:
 - Run `relcheck` in the repo, or `relcheck -V NEW` when a new version is named.
 - If no version is named, look at the changes since the last tag (`git log --oneline LAST..`) and propose one: a patch for fixes, a minor version for new features or changed output. Ask before using it.
 - **Release names:** if the project names its releases (some groups use, say, a random plant genus), follow that convention. Put the name in brackets after the version.
+- **Family crates:** if `cratefam` (farm-tools) is set up, relcheck's "family crates" section (or `cratefam stale --dir .`) lists dependencies on sibling crates that are behind their newest release. Release binaries are built from Cargo.lock, so bring them up to date while preparing the version: `cargo update -p X`, or for a new minor version a Cargo.toml edit plus a build and test. When several sibling crates go out together, `cratefam order A B` gives the order: dependencies first, each on crates.io before the next is prepared.
 
 Show the user the blockers and the plan in a few lines. Fix the blockers that are code or metadata yourself, such as a missing `version =` on a path dependency, a missing `description`, or a missing licence file. Ask first about blockers that are decisions:
 - **A bioconda name clash** (the name may already belong to a different tool). Suggest names and check each with `relcheck --only bioconda -n NAME`.
@@ -57,6 +58,8 @@ These are public and hard to undo. Get a yes for each step, even if earlier step
 ## 4. Wrap up
 
 Re-run `relcheck` and report what's live where, with links. If it says something is missing, report that rather than "done". Record the version, the date and anything pending (e.g. a bioconda PR awaiting review) in the project's notes.
+
+**Tell the crates that use it.** With `cratefam` and a project hub (`hub`), once the version is on crates.io, `cratefam notes NAME VERSION` prints a `hub note` command for each sibling crate that uses this one and isn't on the new version yet, with the fix for each. Run them (hub notes are local) and mention them to the user. Each project's next session sees its note at start-up.
 
 ## Lessons
 - **bioconda licences:** check the licence of bundled data as well as the code, and list every licence file in `license_file`.

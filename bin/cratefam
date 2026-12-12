@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""cratefam — a family of Rust crates you maintain: who depends on whom, and who is behind.
+
+  cratefam                  the family graph, layer by layer, each family dependency marked
+                            ok / update / bump; then what to fix. Layer 0 uses no other family
+                            crate; each layer only uses layers below it, so release bottom-up.
+  cratefam users CRATE      the crates that use CRATE, and how up to date each one is (-t: also
+                            the ones that use it indirectly)
+  cratefam order [CRATE..]  the order to release in: the whole family, or CRATE and everything
+                            downstream of it that needs a release after it
+  cratefam stale            only the dependencies that are behind; exit 1 if there are any.
+                            --of CRATE[,CRATE]: one crate's. --dir DIR: the repo at DIR (any
+                            checkout). --summary: one line. --json: for scripts (relcheck, inbox)
+  cratefam notes CRATE [V]  `hub note` commands telling each crate that uses CRATE that version V
+                            (default: the newest on crates.io) is out, with the fix for each
+  cratefam dot              the graph in Graphviz dot: cratefam dot | dot -Tpng -o family.png
+
+Options: --offline (no registry lookups: cached data only), --max-age S (how old the cached
+registry data may be, default 3600 s), -r DIR (a repo; repeatable), --dev (dev-dependencies
+count as well).
+
+A dependency of crate D on family crate X is
+  ok      D's Cargo.lock has the newest release of X (non-yanked, not a pre-release)
+  update  D's Cargo.toml already allows it, so `cargo update -p X` is enough, with no code change
+  bump    D's requirement excludes it (e.g. "0.6" when 0.7.1 is out): edit Cargo.toml, then build
+          and test. A new minor version of a 0.x crate may change its API.
+  path / git  not from crates.io (crates.io refuses a git dependency, or a path one with no version)
+Release binaries (cargo-dist, bioconda) are built from Cargo.lock, so "update" matters too.
+
+The family is every Rust crate in the repos listed in all of: the `dir:` lines of a project hub
+(`hub`, $HUB_DIR or ~/hub), ~/.config/cratefam/repos and $CRATEFAM_REPOS (one dir per line, '#'
+comments and globs allowed; $CRATEFAM_REPOS may instead be dirs joined by ':'), and -r DIR
+(with -r, only those). Workspace members count. When two checkouts hold the same crate, the newer
+  one is used and the other is listed. Crates with no family links are listed on one line.
+
+Only reads. Releases come from the crates.io sparse index (index.crates.io, as cargo uses),
+cached in ~/.cache/cratefam.
+"""
+import glob, json, os, re, shlex, shutil, subprocess, sys, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        sys.exit("cratefam: needs Python 3.11+ (tomllib) or the tomli package")
+
+PROG = os.path.basename(sys.argv[0]) or "cratefam"
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")), "cratefam")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "cratefam", "repos")
+HUB = os.environ.get("HUB_DIR", os.path.join(HOME, "hub"))
+TTY = sys.stdout.isatty()
+def c(t, code): return f"\033[{code}m{t}\033[0m" if TTY else str(t)
+bold, dim, red, yellow, green, cyan = (lambda t: c(t, "1")), (lambda t: c(t, "2")), (lambda t: c(t, "31")), \
+    (lambda t: c(t, "33")), (lambda t: c(t, "32")), (lambda t: c(t, "36"))
+
+
+# ---------- versions and requirements (Cargo's rules) ----------
+
+VRE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+\S*)?\s*$")
+def ver(s):
+    """'0.7.1' -> (0, 7, 1); pre-releases -> None (they are never 'the newest release')."""
+    m = VRE.match(s or "")
+    return (int(m[1]), int(m[2]), int(m[3])) if m and not m[4] else None
+def vs(v): return ".".join(map(str, v)) if v else "-"
+
+CMP = re.compile(r"^(=|>=|<=|>|<|~|\^)?\s*v?(\*|[xX]|\d+)(?:\.(\*|[xX]|\d+))?(?:\.(\*|[xX]|\d+))?(?:-[0-9A-Za-z.-]+)?$")
+def _one(comp, v):
+    m = CMP.match(comp.strip())
+    if not m:
+        return None
+    op, parts = m[1] or "^", [p for p in (m[2], m[3], m[4]) if p is not None]
+    nums = []
+    for p in parts:
+        if p in "*xX":
+            op = "=" if nums else op
+            break
+        nums.append(int(p))
+    if not nums:
+        return True
+    n, M = len(nums), nums[0]
+    mi, pa = (nums + [0, 0])[1], (nums + [0, 0])[2]
+    lo = (M, mi, pa)
+    nxt = (M + 1, 0, 0) if n == 1 else (M, mi + 1, 0) if n == 2 else (M, mi, pa + 1)
+    if op == "^":
+        hi = (M + 1, 0, 0) if n == 1 or M > 0 else (0, mi + 1, 0) if n == 2 or mi > 0 else (0, 0, pa + 1)
+        return lo <= v < hi
+    if op == "~":
+        return lo <= v < ((M + 1, 0, 0) if n == 1 else (M, mi + 1, 0))
+    if op == "=":
+        return lo <= v < nxt
+    return {">=": v >= lo, ">": v >= nxt, "<": v < lo, "<=": v < nxt}[op]
+def allows(req, v):
+    """Does Cargo requirement `req` admit version tuple v? None when req can't be parsed."""
+    if not req or v is None:
+        return None
+    res = [_one(p, v) for p in req.split(",")]
+    return None if None in res else all(res)
+
+
+# ---------- the registry (crates.io sparse index) ----------
+
+def index_path(name):
+    n = name.lower()
+    return f"1/{n}" if len(n) == 1 else f"2/{n}" if len(n) == 2 else f"3/{n[0]}/{n}" if len(n) == 3 \
+        else f"{n[:2]}/{n[2:4]}/{n}"
+
+def registry(names, offline=False, max_age=3600, fresh=()):
+    """name -> sorted list of released (non-yanked, non-pre-release) version tuples; [] = not on crates.io;
+    None = unknown (offline with nothing cached). Returns (data, oldest fetch time used, errors)."""
+    os.makedirs(CACHE, exist_ok=True)
+    cf = os.path.join(CACHE, "index.json")
+    try:
+        cache = json.load(open(cf))
+    except (OSError, ValueError):
+        cache = {}
+    now, errs = time.time(), []
+
+    def fetch(name):
+        req = urllib.request.Request("https://index.crates.io/" + index_path(name),
+                                     headers={"User-Agent": "cratefam (farm-tools)"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                lines = r.read().decode().splitlines()
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                return name, {"t": now, "vers": []}
+            errs.append(f"{name}: HTTP {e.code}"); return name, None
+        except Exception as e:
+            errs.append(f"{name}: {type(e).__name__}"); return name, None
+        vers = []
+        for l in lines:
+            try:
+                d = json.loads(l)
+            except ValueError:
+                continue
+            if not d.get("yanked") and ver(d.get("vers")):
+                vers.append(d["vers"])
+        return name, {"t": now, "vers": vers}
+
+    todo = [n for n in names if not offline and
+            (n in fresh or n not in cache or now - cache[n]["t"] > max_age)]
+    if todo:
+        with ThreadPoolExecutor(8) as ex:
+            for n, d in ex.map(fetch, todo):
+                if d is not None:
+                    cache[n] = d
+        try:
+            tmp = cf + f".{os.getpid()}"
+            json.dump(cache, open(tmp, "w")); os.replace(tmp, cf)
+        except OSError:
+            pass
+    out = {n: (sorted(ver(v) for v in cache[n]["vers"]) if n in cache else None) for n in names}
+    oldest = min((cache[n]["t"] for n in names if n in cache), default=None)
+    return out, oldest, errs
+
+
+# ---------- the repos ----------
+
+def hub_dirs():
+    """dir -> hub project name, from the hub's projects/*.md front matter."""
+    out = {}
+    for p in sorted(glob.glob(os.path.join(HUB, "projects", "*.md"))):
+        try:
+            head = open(p).read(2000)
+        except OSError:
+            continue
+        name = os.path.basename(p)[:-3]
+        m = re.search(r"^dir:\s*(.+)$", head, re.M)
+        for d in (m[1].split(",") if m else []):
+            d = os.path.expanduser(d.strip())
+            if d:
+                out[os.path.realpath(d)] = name
+    return out
+
+def repo_dirs(extra):
+    if extra:
+        return [os.path.expanduser(d) for d in extra], "-r"
+    dirs, src = list(hub_dirs()), ["the hub"] if hub_dirs() else []
+    lists = []
+    if os.path.isfile(CONF):
+        lists.append((open(CONF).read().splitlines(), CONF.replace(HOME, "~")))
+    env = os.environ.get("CRATEFAM_REPOS")
+    if env:
+        lists.append((open(env).read().splitlines(), env) if os.path.isfile(env) else (env.split(":"), "$CRATEFAM_REPOS"))
+    for lines, name in lists:
+        src.append(name)
+        for l in lines:
+            l = l.split("#")[0].strip()
+            if l:
+                dirs += sorted(glob.glob(os.path.expanduser(l))) or [os.path.expanduser(l)]
+    if not dirs:
+        sys.exit(f"{PROG}: no repos: keep a project hub, list repo dirs in {CONF.replace(HOME, '~')}, or pass -r DIR")
+    return dirs, " + ".join(src)
+
+def git(d, *a):
+    try:
+        r = subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+def load_toml(p):
+    try:
+        with open(p, "rb") as f:
+            return tomllib.load(f)
+    except (OSError, ValueError):
+        return None
+
+def scan(root):
+    """Every package in the repo at root: name, version, deps, lock, git state."""
+    top = load_toml(os.path.join(root, "Cargo.toml"))
+    if top is None:
+        return []
+    ws = top.get("workspace", {})
+    wsdeps, wspkg = ws.get("dependencies", {}), ws.get("package", {})
+    manifests = [(root, top)] if "package" in top else []
+    excl = {os.path.realpath(os.path.join(root, e)) for e in ws.get("exclude", [])}
+    for pat in ws.get("members", []):
+        for md in sorted(glob.glob(os.path.join(root, pat))):
+            if os.path.realpath(md) in excl or os.path.realpath(md) == os.path.realpath(root):
+                continue
+            t = load_toml(os.path.join(md, "Cargo.toml"))
+            if t and "package" in t:
+                manifests.append((md, t))
+    lock = {}
+    lt = load_toml(os.path.join(root, "Cargo.lock")) or {}
+    for p in lt.get("package", []):
+        lock.setdefault(p["name"], []).append((p["version"], p.get("source", "")))
+    tag = git(root, "describe", "--tags", "--abbrev=0")
+    since = git(root, "rev-list", "--count", f"{tag}..HEAD") if tag else ""
+    date = git(root, "log", "-1", "--format=%cs")
+    pkgs = []
+    for md, t in manifests:
+        p = t["package"]
+        v = p.get("version", "0.0.0")
+        if isinstance(v, dict):
+            v = wspkg.get("version", "0.0.0")
+        deps = {}
+        def add(table, kind):
+            for key, spec in (table or {}).items():
+                if isinstance(spec, dict) and spec.get("workspace"):
+                    base = wsdeps.get(key, {})
+                    spec = {**({"version": base} if isinstance(base, str) else base),
+                            **{k: x for k, x in spec.items() if k != "workspace"}}
+                if isinstance(spec, str):
+                    spec = {"version": spec}
+                name = spec.get("package", key)
+                d = {"req": spec.get("version"), "path": spec.get("path"), "git": spec.get("git"), "kind": kind}
+                if name not in deps or (deps[name]["kind"] == "dev" and kind == "normal"):
+                    deps[name] = d
+        for sec, kind in (("dependencies", "normal"), ("build-dependencies", "normal"), ("dev-dependencies", "dev")):
+            add(t.get(sec), kind)
+            for tgt in t.get("target", {}).values():
+                add(tgt.get(sec), kind)
+        pub = p.get("publish", True)
+        pkgs.append({"name": p["name"], "version": v, "dir": md, "root": root, "deps": deps, "lock": lock,
+                     "has_lock": bool(lt), "publish": pub not in (False, []), "tag": tag,
+                     "since": int(since) if since.isdigit() else 0, "date": date})
+    return pkgs
+
+
+class Family:
+    def __init__(self, a):
+        self.a = a
+        dirs, self.src = repo_dirs(a.repo)
+        self.hub = hub_dirs()
+        roots, seen = [], set()
+        for d in dirs:
+            r = os.path.realpath(d)
+            if r not in seen and os.path.isfile(os.path.join(r, "Cargo.toml")):
+                seen.add(r); roots.append(d)
+        with ThreadPoolExecutor(8) as ex:
+            scanned = [p for ps in ex.map(scan, roots) for p in ps]
+        here = []
+        if a.dir:
+            r = sh_root(a.dir)
+            here = scan(r) if r else []
+            if not here:
+                sys.exit(f"{PROG}: no Cargo.toml in the repo at {a.dir}")
+        byname = {}
+        for p in scanned:
+            byname.setdefault(p["name"], []).append(p)
+        self.pkgs, self.others = {}, {}
+        for n, ps in byname.items():
+            ps.sort(key=lambda p: (ver(p["version"]) or (0, 0, 0), p["date"]), reverse=True)
+            self.pkgs[n], self.others[n] = ps[0], ps[1:]
+        for p in here:  # the repo being checked wins over other checkouts of the same crate
+            old = self.pkgs.get(p["name"])
+            if old and os.path.realpath(old["root"]) != os.path.realpath(p["root"]):
+                self.others[p["name"]] = [old] + [o for o in self.others.get(p["name"], [])
+                                                  if os.path.realpath(o["root"]) != os.path.realpath(p["root"])]
+            self.pkgs[p["name"]] = p
+        self.here = [p["name"] for p in here]
+        names = set(self.pkgs)
+        self.edges = {}  # (D, X) -> dep spec
+        for n, p in self.pkgs.items():
+            for x, d in p["deps"].items():
+                if x in names and x != n:
+                    self.edges[(n, x)] = d  # dev-only edges are kept but only count with --dev
+        linked = {n for e in self.edges for n in e}
+        self.reg, self.reg_t, self.reg_err = registry(sorted(linked | set(self.here)), a.offline, a.max_age,
+                                                      fresh=set(getattr(a, "fresh", ())))
+        self.layers, self.cycle = self._layers(linked)
+        self.linked = linked
+
+    def hubname(self, n):
+        r = os.path.realpath(self.pkgs[n]["root"])
+        return self.hub.get(r) or self.hub.get(os.path.realpath(self.pkgs[n]["dir"])) or n
+
+    def counts(self, d):
+        return d["kind"] == "normal" or self.a.dev
+
+    def latest(self, x):
+        v = self.reg.get(x)
+        return v[-1] if v else None
+
+    def status(self, dn, x, target=None):
+        """-> dict(status, req, locked, latest, fix) for crate dn's dependency on x."""
+        d, p = self.edges[(dn, x)], self.pkgs[dn]
+        tv = target or self.latest(x)
+        locked_all = sorted({ver(v) for v, src in p["lock"].get(x, []) if src.startswith("registry") and ver(v)})
+        ok_locked = [v for v in locked_all if allows(d["req"], v)] if d["req"] else locked_all
+        lk = (ok_locked or locked_all or [None])[-1]
+        r = {"crate": dn, "dep": x, "req": d["req"], "kind": d["kind"], "locked": vs(lk), "latest": vs(tv),
+             "dir": p["root"], "dup": [vs(v) for v in locked_all] if len(locked_all) > 1 else []}
+        if d["git"]:
+            return {**r, "status": "git", "fix": f"use a crates.io release of {x} instead of the git source"}
+        if d["path"]:
+            st = "path" if not d["req"] else "path+version"
+            return {**r, "status": st, "fix": "" if d["req"] else f'add version = "{vs(tv)}" next to path'}
+        if tv is None:
+            unk = self.reg.get(x) is None
+            return {**r, "status": "unknown" if unk else "unpublished",
+                    "fix": "" if unk else f"{x} is not on crates.io"}
+        if lk == tv or (lk and lk > tv):
+            return {**r, "status": "ok", "fix": ""}
+        if allows(d["req"], tv):
+            if lk is None:  # no lock file: a fresh resolve takes the newest allowed
+                return {**r, "status": "ok", "fix": ""}
+            pin = f"{x}@{vs(lk)}" if len(locked_all) > 1 else x
+            return {**r, "status": "update", "fix": f"cargo update -p {pin}"}
+        return {**r, "status": "bump", "fix": f'{x} = "{vs(tv)}" in Cargo.toml, then build and test'}
+
+    def _layers(self, linked):
+        deps = {n: {x for (d, x), s in self.edges.items() if d == n and s["kind"] == "normal"} for n in linked}
+        layer, left = {}, set(linked)
+        while left:
+            ready = [n for n in left if deps[n] <= set(layer)]
+            if not ready:
+                break
+            for n in ready:
+                layer[n] = 1 + max((layer[x] for x in deps[n]), default=-1)
+            left -= set(ready)
+        out = {}
+        for n, k in layer.items():
+            out.setdefault(k, []).append(n)
+        return {k: sorted(v) for k, v in sorted(out.items())}, sorted(left)
+
+    def users(self, x, transitive=False):
+        direct = sorted(d for (d, y), s in self.edges.items() if y == x and self.counts(s))
+        if not transitive:
+            return direct, {}
+        via, todo, seen = {}, list(direct), set(direct)
+        while todo:
+            n = todo.pop()
+            for (d, y), s in self.edges.items():
+                if y == n and self.counts(s) and d not in seen and d != x:
+                    seen.add(d); via[d] = n; todo.append(d)
+        return direct, via
+
+    def node_notes(self, n):
+        p, out = self.pkgs[n], []
+        local, top, pub = ver(p["version"]), self.latest(n), self.reg.get(n)
+        tagv = ver(re.sub(r"^.*?(\d+\.\d+\.\d+.*)$", r"\1", p["tag"])) if p["tag"] else None
+        if not p["publish"]:
+            out.append("publish = false")
+        elif pub == []:
+            out.append("not on crates.io")
+        elif top and local and local > top and tagv == local:
+            out.append(red(f"tagged {p['tag']} but crates.io has {vs(top)}: publish missed?"))
+        elif top and local and local < top:
+            out.append(yellow(f"this checkout is {p['version']}, crates.io has {vs(top)}: git pull?"))
+        if p["since"]:
+            out.append(f"+{p['since']} commits since {p['tag']}")
+        for o in self.others.get(n, []):
+            out.append(dim(f"other checkout {short(o['root'])} ({o['version']}, last commit {o['date'] or '?'})"))
+        return out
+
+
+def sh_root(d):
+    r = git(d, "rev-parse", "--show-toplevel")
+    return r or (d if os.path.isfile(os.path.join(d, "Cargo.toml")) else None)
+
+def short(p):
+    return p.replace(HOME, "~")
+
+def mark(s, name=None):
+    name = name or s["dep"]
+    st = s["status"]
+    dev = dim(" (dev)") if s["kind"] == "dev" else ""
+    if st == "ok":
+        return green(name + " ✓") + dev
+    if st == "update":
+        return yellow(f"{name} {s['locked']}→{s['latest']} update") + dev
+    if st == "bump":
+        return red(f"{name} {s['locked'] if s['locked'] != '-' else s['req']}→{s['latest']} bump") + dev
+    if st in ("path", "git"):
+        return cyan(f"{name} ({st})") + dev
+    return dim(f"{name} ({st})") + dev
+
+def vislen(s):
+    return len(re.sub(r"\033\[[0-9;]*m", "", s))
+
+def wrap_items(prefix, items, width):
+    lines, cur = [], prefix
+    for it in items:
+        if vislen(cur) + 2 + vislen(it) > width and vislen(cur) > len(prefix):
+            lines.append(cur); cur = " " * len(prefix)
+        cur += ("  " if vislen(cur) > len(prefix) else "") + it
+    lines.append(cur)
+    return lines
+
+
+# ---------- commands ----------
+
+def stale_list(f, of=None):
+    out = []
+    for (d, x), s in sorted(f.edges.items()):
+        if of and d not in of:
+            continue
+        if not f.counts(s):
+            continue
+        st = f.status(d, x)
+        if st["status"] in ("update", "bump", "git") or (st["status"] == "path"):
+            out.append(st)
+    return out
+
+def header(f):
+    age = ""
+    if f.a.offline:
+        age = "offline: cached registry data" + (f", {ago(f.reg_t)} old" if f.reg_t else " (none)")
+    elif f.reg_t:
+        age = f"crates.io index, {ago(f.reg_t)} old" if time.time() - f.reg_t > 60 else "crates.io index"
+    print(bold(f"{PROG}") + f"  {len(f.pkgs)} crates from {f.src}, {len(f.linked)} linked" + dim(f"  ({age})"))
+    for e in f.reg_err[:3]:
+        print(yellow(f"registry lookup failed: {e}"))
+
+def ago(t):
+    s = time.time() - t
+    return f"{s / 60:.0f} min" if s < 3600 else f"{s / 3600:.0f} h" if s < 172800 else f"{s / 86400:.0f} days"
+
+def cmd_graph(f):
+    header(f)
+    width = shutil.get_terminal_size((120, 20)).columns
+    names = [n for k in f.layers for n in f.layers[k]] + f.cycle
+    w = max([len(f"{n} {f.pkgs[n]['version']}") for n in names] + [10])
+    users = {}
+    for (d, x), s in f.edges.items():
+        if f.counts(s):
+            users[x] = users.get(x, 0) + 1
+    for k, ns in list(f.layers.items()) + ([("cycle", f.cycle)] if f.cycle else []):
+        print()
+        for i, n in enumerate(ns):
+            lab = (f"layer {k}" if i == 0 else "").ljust(9) if k != "cycle" else ("cycle" if i == 0 else "").ljust(9)
+            head = f"{lab} {bold(n)} {f.pkgs[n]['version']}".ljust(9 + w + 2 + (len(bold('')) if TTY else 0))
+            marks = [mark(f.status(d, x)) for (d, x) in sorted(f.edges) if d == n]  # dev-only ones marked (dev)
+            if not marks:
+                marks = [dim(f"used by {users.get(n, 0)}")]
+            for line in wrap_items(head + "  ", marks, width):
+                print(line)
+            for note in f.node_notes(n):
+                print(" " * 12 + dim("· ") + note)
+    alone = sorted(set(f.pkgs) - f.linked)
+    if alone:
+        print("\n" + dim("no family links: " + ", ".join(alone)))
+    st = stale_list(f)
+    if st:
+        crates = sorted({s["crate"] for s in st})
+        print("\n" + bold(f"Behind") + dim(f"  ({len(st)} dependencies in {len(crates)} crates)"))
+        for cr in crates:
+            print(f"  {bold(cr)}  " + dim(short(f.pkgs[cr]["root"])))
+            for s in st:
+                if s["crate"] == cr:
+                    why = (f"{s['locked']} -> {s['latest']}" if s["status"] == "update" else
+                           f"requires \"{s['req']}\", newest is {s['latest']}" if s["status"] == "bump" else s["status"])
+                    if s["fix"]:
+                        print(f"     {s['fix']}" + dim(f"   # {s['dep']}: {why}"))
+                    else:
+                        print(dim(f"     {s['dep']}: {why}"))
+    else:
+        print("\n" + green("Every family dependency is on the newest release."))
+    return 0
+
+def cmd_users(f, x, transitive):
+    if x not in f.pkgs:
+        sys.exit(f"{PROG}: {x} is not in the family (see `{PROG}` for the list)")
+    header(f)
+    direct, via = f.users(x, transitive)
+    top = f.latest(x)
+    print(f"\n{bold(x)} {f.pkgs[x]['version']}" + dim(f"  (crates.io: {vs(top) if top else 'not published'})"))
+    if not direct:
+        print(dim("  nothing in the family uses it")); return 0
+    w = max(len(d) for d in direct + list(via))
+    for d in direct:
+        s = f.status(d, x)
+        req = f'"{s["req"]}"' if s["req"] else s["status"]
+        print(f"  {d.ljust(w)}  {mark(s, x)}  " + dim(f"requires {req}, locked {s['locked']}") +
+              (f"   {s['fix']}" if s["fix"] else ""))
+    for d in sorted(via):
+        print(dim(f"  {d.ljust(w)}  indirectly, via {via[d]}"))
+    return 0
+
+def cmd_order(f, roots):
+    header(f)
+    if roots:
+        for r in roots:
+            if r not in f.pkgs:
+                sys.exit(f"{PROG}: {r} is not in the family")
+        want = set(roots)
+        for r in roots:
+            want |= set(f.users(r, True)[0]) | set(f.users(r, True)[1])
+        print(dim(f"\nAfter changes to {', '.join(roots)}: release these, in this order. Within a step the order"
+                  " doesn't matter. A crate further up only needs a release if it should ship the new code."))
+    else:
+        want = f.linked
+        print(dim("\nThe whole family, bottom-up. Within a step the order doesn't matter."))
+    step = 0
+    for k, ns in f.layers.items():
+        ns = [n for n in ns if n in want]
+        if not ns:
+            continue
+        step += 1
+        bits = []
+        for n in ns:
+            uses = sorted(x for (d, x), s in f.edges.items() if d == n and x in want and s["kind"] == "normal")
+            bits.append(bold(n) + (dim(f" (uses {', '.join(uses)})") if uses else ""))
+        print(f"  {step}. " + ", ".join(bits))
+    if f.cycle:
+        print(red(f"  dependency cycle: {', '.join(f.cycle)}"))
+    return 0
+
+def cmd_stale(f, of, summary, as_json):
+    of = set(of.split(",")) if of else (set(f.here) if f.here else None)
+    st = stale_list(f, of)
+    if as_json:
+        print(json.dumps({"family": sorted(f.linked), "checked": sorted(of) if of else sorted(f.linked),
+                          "in_family": bool(of is None or of & f.linked), "stale": st,
+                          "registry_age_s": int(time.time() - f.reg_t) if f.reg_t else None,
+                          "errors": f.reg_err}, indent=1))
+    elif summary:
+        bad = [s for s in st if s["status"] in ("update", "bump")]
+        if bad:
+            crates = {}
+            for s in bad:
+                crates.setdefault(s["crate"], []).append(s["dep"] + ("!" if s["status"] == "bump" else ""))
+            print(f"{len(crates)} crate(s) behind on family crates: " +
+                  "; ".join(f"{k} ({', '.join(v)})" for k, v in sorted(crates.items())) +
+                  f"   ({PROG} for fixes; ! = Cargo.toml edit)")
+        else:
+            print("family crates up to date")
+    else:
+        header(f)
+        if not st:
+            print(green("\nNothing is behind."))
+        for s in st:
+            print(f"  {s['crate']}: {mark(s)}" + (f"   {s['fix']}" if s["fix"] else ""))
+    return 1 if any(s["status"] in ("update", "bump") for s in st) else 0
+
+def cmd_notes(f, x, v):
+    if x not in f.pkgs:
+        sys.exit(f"{PROG}: {x} is not in the family")
+    target = ver(v) if v else f.latest(x)
+    if v and not target:
+        sys.exit(f"{PROG}: {v} is not a release version")
+    if not target:
+        sys.exit(f"{PROG}: {x} has no release on crates.io; give the version: {PROG} notes {x} VERSION")
+    published = target in (f.reg.get(x) or [])
+    direct, _ = f.users(x)
+    hub = shutil.which("hub") and os.path.isdir(os.path.join(HUB, "projects"))
+    src, cl = f.hubname(x), os.path.join(f.pkgs[x]["root"], "CHANGELOG.md")
+    print(f"# {x} {vs(target)}" + ("" if published else "  (not on crates.io yet: send these once it is)"))
+    sent = 0
+    for d in direct:
+        s = f.status(d, x, target)
+        if s["status"] == "ok":
+            print(f"# {d}: already has {vs(target)}"); continue
+        if s["status"] in ("path", "path+version", "git"):
+            print(f"# {d}: uses {x} as a {s['status']} dependency"); continue
+        how = (f"its Cargo.toml allows it, so `cargo update -p {x}` is enough (locked now: {s['locked']})"
+               if s["status"] == "update" else
+               f"its Cargo.toml asks for \"{s['req']}\", which excludes it: set {x} = \"{vs(target)}\", then build "
+               f"and test (a new minor version of a 0.x crate may change its API)")
+        msg = (f"{x} {vs(target)} is out on crates.io; {d} uses {x}, and {how}. What changed: "
+               f"{short(cl) if os.path.isfile(cl) else 'the ' + x + ' repo'}. Ship it in {d}'s next release "
+               f"(binaries are built from Cargo.lock).")
+        if hub:
+            print(f"hub note --from {shlex.quote(src)} {shlex.quote(f.hubname(d))} {shlex.quote(msg)}")
+        else:
+            print(f"# for {d}: {msg}")
+        sent += 1
+    if not direct:
+        print(f"# nothing in the family uses {x}")
+    return 0
+
+def cmd_dot(f):
+    col = {"ok": "forestgreen", "update": "darkorange", "bump": "red3"}
+    print("digraph family {\n  rankdir=BT; node [shape=box, style=rounded, fontname=Helvetica];")
+    for k, ns in f.layers.items():
+        print("  { rank=same; " + " ".join(f'"{n}";' for n in ns) + " }")
+    for n in sorted(f.linked):
+        print(f'  "{n}" [label="{n}\\n{f.pkgs[n]["version"]}"];')
+    for (d, x) in sorted(f.edges):
+        if f.counts(f.edges[(d, x)]):
+            s = f.status(d, x)
+            lab = "" if s["status"] == "ok" else f' label="{s["locked"]}→{s["latest"]}" fontsize=9'
+            print(f'  "{d}" -> "{x}" [color={col.get(s["status"], "gray50")}{lab}];')
+    print("}")
+    return 0
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(prog=PROG, add_help=False)
+    ap.add_argument("cmd", nargs="?", default="graph")
+    ap.add_argument("args", nargs="*")
+    ap.add_argument("-r", "--repo", action="append")
+    ap.add_argument("--dir")
+    ap.add_argument("--of")
+    ap.add_argument("--offline", action="store_true")
+    ap.add_argument("--max-age", type=int, default=3600)
+    ap.add_argument("--dev", action="store_true")
+    ap.add_argument("-t", "--transitive", action="store_true")
+    ap.add_argument("--summary", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("-h", "--help", action="store_true")
+    a = ap.parse_args()
+    if a.help or a.cmd in ("help",):
+        print(__doc__.strip().replace("cratefam", PROG)); return 0
+    cmds = {"graph", "users", "order", "stale", "notes", "dot"}
+    if a.cmd not in cmds:
+        sys.exit(f"{PROG}: unknown command {a.cmd!r} (one of: {', '.join(sorted(cmds))}; -h for help)")
+    if a.cmd == "notes":
+        if not a.args:
+            sys.exit(f"{PROG}: notes CRATE [VERSION]")
+        a.fresh = [a.args[0]]  # just released: don't trust a cached index for it
+    f = Family(a)
+    if a.cmd == "graph":
+        return cmd_graph(f)
+    if a.cmd == "users":
+        if not a.args:
+            sys.exit(f"{PROG}: users CRATE")
+        return cmd_users(f, a.args[0], a.transitive)
+    if a.cmd == "order":
+        return cmd_order(f, a.args)
+    if a.cmd == "stale":
+        return cmd_stale(f, a.of, a.summary, a.json)
+    if a.cmd == "notes":
+        return cmd_notes(f, a.args[0], a.args[1] if len(a.args) > 1 else None)
+    return cmd_dot(f)
+
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.exit(main())

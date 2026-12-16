@@ -19,13 +19,19 @@ Flags MEMLIMIT / RUNLIMIT kills and shows max mem used vs. requested.
 EOF
 }
 
-pat=""; file=""; tmo=0; nowait=0; tailn=5
-while getopts ":J:F:T:k:nh" o; do
-  case $o in J) pat=$OPTARG ;; F) file=$OPTARG ;; T) tmo=$OPTARG ;; k) tailn=$OPTARG ;;
-             n) nowait=1 ;; h) usage; exit 0 ;; *) usage >&2; exit 2 ;; esac
+pat=""; file=""; tmo=0; nowait=0; tailn=5; ids=()
+while (( $# )); do   # options may come before or after the ids (`bdone 123 -T 600` too)
+  OPTIND=1
+  while getopts ":J:F:T:k:nh" o; do
+    case $o in J) pat=$OPTARG ;; F) file=$OPTARG ;; T) tmo=$OPTARG ;; k) tailn=$OPTARG ;;
+               n) nowait=1 ;; h) usage; exit 0 ;; *) usage >&2; exit 2 ;; esac
+  done
+  shift $((OPTIND-1))
+  if (( $# )); then
+    [[ $1 =~ ^[0-9]+(\[[0-9]+\])?$ ]] || { echo "bdone: not a job id: $1 (see bdone -h)" >&2; exit 2; }
+    ids+=("$1"); shift
+  fi
 done
-shift $((OPTIND-1))
-ids=("$@")
 if [[ -n $file ]]; then   # 'Job <123>' (bsub output) if present, else every bare integer token
   if grep -q 'Job <[0-9]' "$file"; then fids=$(grep -oE 'Job <[0-9]+>' "$file" | tr -dc '0-9\n')
   else fids=$(tr -s ' ,\t' '\n' < "$file" | grep -xE '[0-9]+'); fi

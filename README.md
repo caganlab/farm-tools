@@ -103,6 +103,9 @@ about the new version and the fix. `cratefam dot | dot -Tpng -o family.png` draw
 repos come from a project hub's `dir:` lines and from `~/.config/cratefam/repos` (one per line,
 globs allowed), or from `-r DIR`. Release binaries are built from Cargo.lock, so an "update" left
 undone ships an old copy of the sibling crate. `inbox` shows a one-line count of crates behind.
+`cratefam hook` is a Claude Code SessionStart hook: in a family crate whose sibling dependencies have
+newer releases, it tells the session which, the fix for each, and their CHANGELOG lines since the
+locked version (silent otherwise, about half a second).
 
 **`inbox`** is for keeping up with many Claude Code sessions at once. It reads the end of each
 session's transcript on this machine (only reads; nothing is sent to them) and says which are waiting

@@ -14,6 +14,10 @@
   cratefam notes CRATE [V]  `hub note` commands telling each crate that uses CRATE that version V
                             (default: the newest on crates.io) is out, with the fix for each
   cratefam dot              the graph in Graphviz dot: cratefam dot | dot -Tpng -o family.png
+  cratefam hook             (a Claude Code SessionStart hook) in a family crate: which family crates
+                            it uses have newer releases, the fix for each and their CHANGELOG lines
+                            since the locked version; silent otherwise. Reads the hook's JSON on
+                            stdin for the session's directory; registry data up to 6 h old
 
 Options: --offline (no registry lookups: cached data only), --max-age S (how old the cached
 registry data may be, default 3600 s), -r DIR (a repo; repeatable), --dev (dev-dependencies
@@ -108,6 +112,9 @@ def index_path(name):
     return f"1/{n}" if len(n) == 1 else f"2/{n}" if len(n) == 2 else f"3/{n[0]}/{n}" if len(n) == 3 \
         else f"{n[:2]}/{n[2:4]}/{n}"
 
+HTTP_TIMEOUT = 15
+
+
 def registry(names, offline=False, max_age=3600, fresh=()):
     """name -> sorted list of released (non-yanked, non-pre-release) version tuples; [] = not on crates.io;
     None = unknown (offline with nothing cached). Returns (data, oldest fetch time used, errors)."""
@@ -123,7 +130,7 @@ def registry(names, offline=False, max_age=3600, fresh=()):
         req = urllib.request.Request("https://index.crates.io/" + index_path(name),
                                      headers={"User-Agent": "cratefam (farm-tools)"})
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
                 lines = r.read().decode().splitlines()
         except urllib.error.HTTPError as e:
             if e.code in (404, 410):
@@ -606,6 +613,77 @@ def cmd_notes(f, x, v):
         print(f"# nothing in the family uses {x}")
     return 0
 
+def changelog_between(root, lo, hi, limit=3):
+    """CHANGELOG.md headings for versions in (lo, hi], newest first, each with its first line."""
+    try:
+        text = open(os.path.join(root, "CHANGELOG.md"), errors="replace").read()
+    except OSError:
+        return []
+    out, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"^##\s+\[?v?(\d+\.\d+\.\d+)\]?(.*)$", line)
+        if m:
+            v, cur = ver(m[1]), None
+            if v and (lo is None or v > lo) and (hi is None or v <= hi):
+                cur = {"head": line[2:].strip(), "first": ""}
+                out.append(cur)
+            continue
+        if line.startswith("#"):
+            cur = None
+        elif cur is not None and not cur.get("done"):
+            s = line.strip()
+            if not s:
+                cur["done"] = bool(cur["first"])  # the first paragraph (or list item) ends
+                continue
+            if cur["first"] and s[:1] in "-*":
+                cur["done"] = True  # the next list item
+                continue
+            cur["first"] = (cur["first"] + " " + s.lstrip("-*").strip()).strip()
+    for e in out:
+        s = e["first"]
+        if len(s) > 170:
+            cut = s[:170]
+            end = max(cut.rfind(". "), cut.rfind("; "))
+            e["first"] = cut[:end + 1] if end > 60 else cut.rsplit(" ", 1)[0] + " ..."
+    return out[:limit]
+
+
+def cmd_hook(f):
+    """SessionStart hook output for the crate(s) in --dir; nothing when all is up to date."""
+    if not f.here:
+        return 0
+    rows, flags = [], []
+    for n in f.here:
+        for (d, x) in sorted(f.edges):
+            if d != n or not f.counts(f.edges[(d, x)]):
+                continue
+            s = f.status(d, x)
+            if s["status"] not in ("update", "bump"):
+                continue
+            how = (f"`cargo update -p {x}` is enough" if s["status"] == "update" else
+                   f"Cargo.toml asks for \"{s['req']}\", which excludes it: edit it, then build and test")
+            row = [f"  - {x} {s['locked']} -> {s['latest']} ({how})" + (f", in {n}" if len(f.here) > 1 else "")]
+            for e in changelog_between(f.pkgs[x]["root"], ver(s["locked"]), ver(s["latest"])):
+                row.append(f"      {e['head']}: {e['first']}" if e["first"] else f"      {e['head']}")
+            rows.append("\n".join(row))
+        for note in f.node_notes(n):
+            plain = re.sub(r"\033\[[0-9;]*m", "", note)
+            if "publish missed" in plain or "git pull" in plain:
+                flags.append(f"  {n}: {plain}")
+    if not rows and not flags:
+        return 0
+    names = ", ".join(f.here)
+    if rows:
+        print(f"[mmfam] {names} uses family crates that have newer releases. Tell the user in a line; "
+              f"update only when the task touches them, before a release, or when asked (the "
+              f"`family-updates` skill says how):")
+        print("\n".join(rows))
+    if flags:
+        print(f"[mmfam] {names}:" if not rows else "  Also:")
+        print("\n".join(flags))
+    return 0
+
+
 def cmd_dot(f):
     col = {"ok": "forestgreen", "update": "darkorange", "bump": "red3"}
     print("digraph family {\n  rankdir=BT; node [shape=box, style=rounded, fontname=Helvetica];")
@@ -640,13 +718,30 @@ def main():
     a = ap.parse_args()
     if a.help or a.cmd in ("help",):
         print(__doc__.strip().replace("cratefam", PROG)); return 0
-    cmds = {"graph", "users", "order", "stale", "notes", "dot"}
+    cmds = {"graph", "users", "order", "stale", "notes", "dot", "hook"}
     if a.cmd not in cmds:
         sys.exit(f"{PROG}: unknown command {a.cmd!r} (one of: {', '.join(sorted(cmds))}; -h for help)")
     if a.cmd == "notes":
         if not a.args:
             sys.exit(f"{PROG}: notes CRATE [VERSION]")
         a.fresh = [a.args[0]]  # just released: don't trust a cached index for it
+    if a.cmd == "hook":  # never fail or hold up a session start
+        global HTTP_TIMEOUT
+        HTTP_TIMEOUT = 4
+        try:
+            cwd = os.getcwd()
+            if not sys.stdin.isatty():
+                try:
+                    cwd = json.loads(sys.stdin.read() or "{}").get("cwd") or cwd
+                except ValueError:
+                    pass
+            root = sh_root(cwd)
+            if not root or not os.path.isfile(os.path.join(root, "Cargo.toml")):
+                return 0
+            a.dir, a.max_age = root, 6 * 3600
+            return cmd_hook(Family(a))
+        except BaseException:  # SystemExit included: a hook must not complain
+            return 0
     f = Family(a)
     if a.cmd == "graph":
         return cmd_graph(f)

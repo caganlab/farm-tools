@@ -77,6 +77,18 @@ species directory, `tol -k ID` the k-mer directory. *Note: unlike the other tool
 specific to Sanger's Tree of Life data layout (`/data/tol/data/<project>/<group>/<Genus_species>`)
 and is only useful there. `TOL_DATA` overrides the root if it moves.*
 
+**`tolasm`** lists the latest assembly of every Tree of Life species on the Sanger farm, one row each:
+the curated FASTA it picks (ToL's designated reference, or a newer curation of the same specimen;
+never a symbiont, a metagenome or hap2 alone), the second haplotype where there is one, the GCA
+accession, assembly level and date (from the NCBI assembly report in each release), the NCBI
+lineage (from taxonkit's local taxonomy), and ploidy from several sources side by side: GoaT's
+direct measurement and estimate, GenomeScope's fitted p and FastK PloidyPlot's k-mer call, plus a
+combined value whose rules `tolasm -h` explains. Filter with `-c CLADE` (any lineage name or
+taxid), `--ploidy 4|3-6|poly`, `--pairs` (both haplotypes), `--level chromosome`, `--released`,
+`-g` groups or `-p` projects; `--count COLUMN` counts instead, and `--paths` prints species and
+path only. The scan of the whole data tree (about two minutes) is cached for a day. *Like `tol`,
+it is specific to Sanger's ToL data layout.*
+
 **`relcheck`** is for people who write tools: run it in a Rust or Python git repo and it works out
 what it would take to release it to crates.io, as GitHub release binaries, and on bioconda. It says
 what is already published where, what blocks a release (a version that wasn't bumped, a dependency
@@ -293,6 +305,7 @@ farm's head nodes.
 | `figs` | `fzf`, `fd`, and `chafa` and/or `viu`; `pdftoppm` for PDFs, `inkscape` or ImageMagick for SVGs |
 | `md` | `mdcat` (or Python `rich` with `md -r`) |
 | `tol` | Python 3; access to the Sanger ToL data tree |
+| `tolasm` | Python 3.8+, access to the Sanger ToL data tree; `taxonkit` (with NCBI's taxdump) for lineages; `goat-cli` for GoaT ploidy (optional) |
 | `relcheck` | Python 3, git, internet access; `cargo` for Rust repos; `gh` and `dist` (cargo-dist) to run the steps it prints |
 | `cspace` | Python 3; `lfs` for the Lustre quota line (optional) |
 | `inbox` | Python 3; optional: LSF (`bjobs`), `gh` (or `GH=/path/to/gh`), `chores`, a hub in `~/hub` or `$HUB_DIR` |

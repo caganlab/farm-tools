@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""tolasm — the latest Tree of Life assembly of every species on the farm, filtered by clade,
+ploidy, assembly level or haplotypes.
+
+  tolasm                         every species, one row each (TSV with a header)
+  tolasm -c Lepidoptera          a clade: any name or taxid in the NCBI lineage (repeatable; -c 'Adonis')
+  tolasm -x Hexapoda             leave a clade out (repeatable)
+  tolasm --ploidy 4              ploidy: a number, a range (3-6), or poly (3 and up); see Ploidy below
+  tolasm --ploidy-from kmer      ... from one source only: kmer (PloidyPlot), gs (GenomeScope's p), goat
+  tolasm --pairs                 only species with two full haplotypes (hap1/hap2 or maternal/paternal)
+  tolasm --level chromosome      the NCBI assembly level of the chosen assembly (released ones)
+  tolasm --released              only released assemblies; paths are their INSDC FASTAs
+  tolasm -g dicots,monocots      ToL group folders;  -p darwin,asg  projects
+  tolasm -f species,path,hap2    columns to print (tolasm --list-fields lists them)
+  tolasm --paths                 species<TAB>path only (what any_latest_assemblies.bash printed)
+  tolasm --count [BY]            counts instead of rows, by a column (default group)
+  tolasm --skipped               species left out (no usable host assembly), and warnings
+  tolasm --refresh               rescan the data tree now (else a scan up to --max-age hours old is used)
+
+Selection, per species (the rules of irx's src/01_get_assemblies.py):
+  1. ToL's reference: release/reference names a GCA; the release link with that GCA gives the
+     assembly name, resolved to its curated FASTA.
+  2. A newer curation of the same ToL id (curated, not yet released) wins over the reference.
+  3. No usable reference: the highest version of each ToL id, then the most recently curated.
+  Symbiont/cobiont dirs (<tolid>.<Genus>_sp_<n>.<v>), metagenomes, working files and
+  organelle-only "assemblies" are never chosen; phased assemblies give hap1, never hap2 alone.
+  hap2 (or maternal for a trio) comes from the release's INSDC FASTA of the same ToL id and
+  version, else a curated <tolid>.hap2.<v>.primary.fa(.gz). Alternate (pseudo-haplotype)
+  assemblies are not counted as a second haplotype.
+
+Ploidy. Each source is its own column (goat_ploidy + goat_direct, gs_p, kmer_ploidy +
+kmer_partition), and `ploidy` (what --ploidy filters on) takes the first of:
+  1. goat_direct: GoaT's directly measured value;
+  2. genomescope: GenomeScope's p when ToL fitted 3 or more (of such species with a direct value,
+     49 of 57 are polyploid; it finds about half the known polyploids);
+  3. kmer: 2 when FastK's PloidyPlot shows the diploid 1:1 pattern (diploid, or its "octaploid"
+     artefact with 4A4B the largest class) and GenomeScope fitted 2;
+and otherwise is empty: GoaT's estimate from relatives (goat_ploidy with goat_direct = no) is not
+used, because it can be wrong for a whole order (in 2026-12 every Diptera was estimated 3 and every
+Hymenoptera 1); --ploidy-from goat or any uses it. ploidy_from names the rung. Other k-mer calls (triploid; tetraploid with p 2) are left to the
+kmer_ploidy column: against direct values they agreed for 232 of 262 diploids, but only 8 of 76
+tetraploids (allopolyploids look diploid by k-mers), and most "triploid" calls were diploids.
+--ploidy-from any keeps a species if any one source matches (--ploidy poly --ploidy-from any is
+the widest net for polyploids); --ploidy-from kmer|gs|goat filters on one source.
+
+Columns come from: each release's NCBI assembly report (accession, level, date, taxid), the
+k-mer folder (genomic_data/<tolid>/pacbio/kmer/k*: PloidyPlot's ploidy, GenomeScope's p, haploid
+length, heterozygosity), GoaT (goat-cli; ploidy; skipped without network), and taxonkit's local NCBI taxonomy (lineage; species without a release get
+their taxid from their name). Data: $TOL_DATA (default /data/tol/data)/<project>/<group>/<Genus_species>;
+a species listed under several projects is scanned once. The scan (a few minutes; run it as a job
+on a login node) is cached in ~/.cache/tolasm/. Only reads.
+"""
+import argparse, csv, glob, gzip, os, re, shutil, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+
+BASE = os.environ.get("TOL_DATA", "/data/tol/data")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "tolasm")
+TABLE, SKIPPED = os.path.join(CACHE, "assemblies.tsv"), os.path.join(CACHE, "skipped.tsv")
+SKIP_PROJECTS = {"all", "resequencing_data", "tolqc"}
+PROJECT_ORDER = ["darwin", "tol", "asg", "erga-bge", "erga", "aegis", "25g"]  # which name to report first
+
+HOST_DIR = re.compile(r"^(?P<tolid>[^.]+)\.(?P<ver>\d+)$")
+SYMBIONT_DIR = re.compile(r"^[^.]+\.[A-Z]")
+RELEASE_NAME = re.compile(r"^(?P<tolid>[^.]+)(?:\.(?P<hap>[a-z][a-z0-9]*))?\.(?P<ver>\d+)$")
+ORGANELLE_CHECK_BYTES = 5_000_000
+ORGANELLE_SEQ = re.compile(r"(^|_)(MT|Pltd|mito\w*|chloro\w*|plastid\w*)(_\d+)?$", re.IGNORECASE)
+PLOIDY_WORDS = {"haploid": 1, "diploid": 2, "triploid": 3, "tetraploid": 4, "pentaploid": 5,
+                "hexaploid": 6, "heptaploid": 7, "octoploid": 8, "octaploid": 8}
+PAIR_HAPS = {"hap1": "hap2", "paternal": "maternal", "maternal": "paternal"}
+
+FIELDS = ["species", "group", "project", "tolid", "assembly", "released", "accession", "level", "date",
+          "taxid", "kingdom", "phylum", "class", "order", "family", "genus", "ploidy", "ploidy_from",
+          "kmer_ploidy", "kmer_partition", "goat_ploidy", "goat_direct", "gs_p", "gs_haploid_mb",
+          "gs_het_pct", "haps", "path", "hap2", "released_path", "rule", "kmer_dir", "lineage", "aliases"]
+DEFAULT_FIELDS = [f for f in FIELDS if f not in ("released_path", "kmer_dir", "lineage", "kmer_partition", "aliases",
+                                                 "goat_ploidy", "goat_direct", "gs_haploid_mb")]
+
+
+def ls(d):
+    try:
+        return sorted(os.scandir(d), key=lambda e: e.name)
+    except OSError:
+        return []
+
+
+# ---------------- the selection rules (from irx src/01_get_assemblies.py) ----------------
+
+def find_fasta(d, tolid, ver, name=None):
+    names = ([name] if name else []) + [os.path.basename(d)]
+    for n in names:
+        for ext in (".primary.fa.gz", ".primary.fa"):
+            p = os.path.join(d, n + ext)
+            if os.path.isfile(p):
+                m = RELEASE_NAME.match(n)
+                return p, (m["hap"] if m and m["hap"] else "primary")
+    for ext in (".primary.fa.gz", ".primary.fa"):
+        p = os.path.join(d, f"{tolid}.hap1.{ver}{ext}")
+        if os.path.isfile(p):
+            return p, "hap1"
+    legacy = sorted((e.name for e in ls(d)
+                     if re.fullmatch(rf"{re.escape(tolid)}_\d+\.curated_primary\.fa(\.gz)?", e.name)),
+                    key=lambda n: not n.endswith(".gz"))
+    if legacy:
+        return os.path.join(d, legacy[0]), "legacy_curated_primary"
+    return None, None
+
+
+def organelle_only(path):
+    try:
+        if os.path.getsize(path) >= ORGANELLE_CHECK_BYTES:
+            return False
+        names = []
+        with (gzip.open if path.endswith(".gz") else open)(path, "rt") as f:
+            for line in f:
+                if line.startswith(">"):
+                    names.append((line[1:].split() or [""])[0])
+        return bool(names) and all(ORGANELLE_SEQ.search(n) for n in names)
+    except (OSError, EOFError):
+        return False
+
+
+def curated_hosts(curated):
+    hosts, n_sym, n_other = {}, 0, 0
+    for e in ls(curated):
+        if not e.is_dir():
+            continue
+        if SYMBIONT_DIR.match(e.name):
+            n_sym += 1
+            continue
+        m = HOST_DIR.match(e.name)
+        if not m:
+            n_other += 1
+            continue
+        hosts.setdefault(m["tolid"], []).append((int(m["ver"]), e.path))
+    return hosts, n_sym, n_other
+
+
+def releases(release):
+    """{name: dict(gca, hap, tolid, ver, fasta, report)} for the release links, and the reference GCA."""
+    out = {}
+    for e in ls(release):
+        if e.name in ("reference", "version") or not e.is_symlink():
+            continue
+        m = RELEASE_NAME.match(e.name)
+        if not m:
+            continue
+        try:
+            gca = os.path.basename(os.readlink(e.path).rstrip("/"))
+        except OSError:
+            continue
+        insdc = os.path.join(e.path, "insdc")
+        fa = sorted(glob.glob(os.path.join(insdc, "*.fa.gz")))
+        rep = sorted(glob.glob(os.path.join(insdc, "*assembly_report.txt")))
+        out[e.name] = {"gca": gca, "hap": m["hap"] or "primary", "tolid": m["tolid"], "ver": int(m["ver"]),
+                       "fasta": fa[0] if fa else None, "report": rep[0] if rep else None}
+    ref = os.path.join(release, "reference")
+    try:
+        refgca = os.path.basename(os.readlink(ref).rstrip("/")) if os.path.islink(ref) else None
+    except OSError:
+        refgca = None
+    return out, refgca
+
+
+def select(asm):
+    hosts, n_sym, n_other = curated_hosts(os.path.join(asm, "curated"))
+    rels, refgca = releases(os.path.join(asm, "release"))
+    info = {"n_host_dirs": sum(len(v) for v in hosts.values()), "n_symbiont_dirs": n_sym,
+            "n_unrecognised_dirs": n_other, "reference": "", "rels": rels}
+    best = {}
+    for tolid, vers in hosts.items():
+        for ver, d in sorted(vers, reverse=True):
+            path, kind = find_fasta(d, tolid, str(ver))
+            if path:
+                best[tolid] = (ver, d, path, kind)
+                break
+    ref_name = None
+    if refgca:
+        ref_name = next((n for n, r in sorted(rels.items())
+                         if r["gca"] == refgca and "alternate" not in n), None)
+    chosen = None
+    if ref_name:
+        info["reference"] = ref_name
+        m = RELEASE_NAME.match(ref_name)
+        tolid, ver = m["tolid"], int(m["ver"])
+        if tolid in best and best[tolid][0] > ver:
+            v, d, path, kind = best[tolid]
+            chosen = {"path": path, "kind": kind, "dir": d, "rule": "newer_curation_than_reference"}
+        else:
+            d = os.path.join(asm, "curated", f"{tolid}.{ver}")
+            if os.path.isdir(d):
+                path, kind = find_fasta(d, tolid, str(ver), name=ref_name)
+                if path:
+                    chosen = {"path": path, "kind": kind, "dir": d, "rule": "release_reference"}
+    if chosen is None and best:
+        v, d, path, kind = max(best.values(), key=lambda b: (os.stat(b[2]).st_mtime, b[0], os.path.basename(b[1])))
+        chosen = {"path": path, "kind": kind, "dir": d,
+                  "rule": "newest_curated_no_reference" if not ref_name else "newest_curated_reference_unresolved"}
+    if chosen and organelle_only(chosen["path"]):
+        info["organelle_only"] = True
+        return None, info
+    return chosen, info
+
+
+# ---------------- what else we know about the chosen assembly ----------------
+
+def report(path):
+    out = {}
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if not line.startswith("#"):
+                    break
+                m = re.match(r"#\s*([^:]+):\s*(.*?)\s*$", line)
+                if m:
+                    out[m[1].strip()] = m[2]
+    except OSError:
+        pass
+    org = re.sub(r"\s*\(.*\)\s*$", "", out.get("Organism name", "")).strip()
+    return {"accession": out.get("GenBank assembly accession", ""), "level": out.get("Assembly level", ""),
+            "date": out.get("Date", ""), "taxid": out.get("Taxid", ""), "organism": org}
+
+
+def kmer_stats(sp, tolid):
+    ids = [tolid] + [e.name for e in ls(os.path.join(sp, "genomic_data")) if e.name != tolid]
+    for i in ids:
+        for k in sorted(glob.glob(os.path.join(sp, "genomic_data", i, "pacbio", "kmer", "k*")), reverse=True):
+            out = {"kmer_dir": k, "kmer_ploidy": "", "kmer_partition": "", "gs_p": "", "gs_haploid_mb": "",
+                   "gs_het_pct": ""}
+            try:
+                for line in open(os.path.join(k, "fastk_ploidyplot.log"), errors="replace"):
+                    m = re.match(r"\s*ploidy\s*=\s*(\w+)", line)
+                    if m:
+                        w = m[1].lower()
+                        out["kmer_ploidy"] = str(PLOIDY_WORDS.get(w, w))
+                    m = re.match(r"\s*partition\s*=\s*(.+?)\s*$", line)
+                    if m:  # the largest class, e.g. 4A4B:93.5%
+                        parts = re.findall(r"(\w+):(-?[\d.]+)%", m[1])
+                        if parts:
+                            top = max(parts, key=lambda x: float(x[1]))
+                            out["kmer_partition"] = f"{top[0]}:{float(top[1]):.0f}%"
+            except OSError:
+                pass
+            try:
+                for line in open(os.path.join(k, "fastk_genomescope_summary.txt"), errors="replace"):
+                    if line.startswith("p = "):
+                        out["gs_p"] = line[4:].strip()
+                    elif line.startswith("Genome Haploid Length"):
+                        nums = re.findall(r"([\d,]+) bp", line)
+                        if nums and nums[-1].replace(",", "").isdigit():
+                            out["gs_haploid_mb"] = f"{int(nums[-1].replace(',', '')) / 1e6:.1f}"
+                    elif line.startswith("Heterozygous (ab)"):
+                        pc = re.findall(r"([\d.]+)%", line)
+                        if pc:
+                            out["gs_het_pct"] = f"{float(pc[-1]):.3f}"
+            except OSError:
+                pass
+            return out
+    return {"kmer_dir": "", "kmer_ploidy": "", "kmer_partition": "", "gs_p": "", "gs_haploid_mb": "", "gs_het_pct": ""}
+
+
+def scan_species(job):
+    sp, species, group, projects, names = job
+    asm = os.path.join(sp, "assembly")
+    if not os.path.isdir(os.path.join(asm, "curated")):
+        return None
+    try:
+        chosen, info = select(asm)
+    except OSError as e:
+        return ("skip", {"species": species, "group": group, "reason": f"error: {e}"})
+    if chosen is None:
+        reason = ("organelle_only" if info.get("organelle_only") else
+                  "host_curation_not_finalised" if info["n_host_dirs"] else
+                  "symbiont_only" if info["n_symbiont_dirs"] else
+                  "unrecognised_dir_names" if info["n_unrecognised_dirs"] else "")
+        return ("skip", {"species": species, "group": group, "reason": reason}) if reason else None
+    rels = info["rels"]
+    m = HOST_DIR.match(os.path.basename(chosen["dir"]))
+    tolid, ver = m["tolid"], int(m["ver"])
+    kind = chosen["kind"] if chosen["kind"] in ("hap1", "hap2", "paternal", "maternal", "primary") else "primary"
+    name = f"{tolid}.{kind}.{ver}" if kind != "primary" else f"{tolid}.{ver}"
+    rel = rels.get(name)
+    if rel is None and kind == "primary":  # some releases name the primary <tolid>.primary.<v>
+        rel = rels.get(f"{tolid}.primary.{ver}")
+    # the second haplotype of the same ToL id and version
+    hap2, haps = "", kind
+    other = PAIR_HAPS.get(kind)
+    if other:
+        r2 = rels.get(f"{tolid}.{other}.{ver}")
+        if r2 and r2["fasta"]:
+            hap2 = r2["fasta"]
+        else:
+            for ext in (".primary.fa.gz", ".primary.fa"):
+                p = os.path.join(chosen["dir"], f"{tolid}.{other}.{ver}{ext}")
+                if os.path.isfile(p):
+                    hap2 = p
+                    break
+        haps = f"{kind}/{other}" if hap2 else kind
+    rep = report(rel["report"]) if rel and rel["report"] else {}
+    taxid = rep.get("taxid", "")
+    if not taxid:  # any release of the species gives the taxid
+        for r in rels.values():
+            if r["report"]:
+                taxid = report(r["report"]).get("taxid", "")
+                if taxid:
+                    break
+    # the released assembly (for --released): the reference, else the newest release of the chosen haplotype
+    rpath = ""
+    if info["reference"] and rels.get(info["reference"], {}).get("fasta"):
+        rpath = rels[info["reference"]]["fasta"]
+    else:
+        cands = [r for r in rels.values() if r["hap"] in (kind, "primary") and r["fasta"]]
+        if cands:
+            rpath = max(cands, key=lambda r: (r["tolid"] == tolid, r["ver"]))["fasta"]
+    row = {"species": species, "group": group, "project": ",".join(projects), "tolid": tolid,
+           "assembly": name, "released": "yes" if rel else "no", "accession": rep.get("accession", "") or (rel or {}).get("gca", ""),
+           "level": rep.get("level", ""), "date": rep.get("date", ""), "taxid": taxid, "haps": haps,
+           "path": chosen["path"], "hap2": hap2, "released_path": rpath, "rule": chosen["rule"]}
+    row.update(kmer_stats(sp, tolid))
+    # one folder under several names (synonyms, renames): report NCBI's name for the assembly if it is one of them
+    org = rep.get("organism", "").replace(" ", "_")
+    if org in names:
+        row["species"] = org
+    row["aliases"] = ",".join(n for n in names if n != row["species"])
+    return ("row", row)
+
+
+def lineages(taxids, names_without):
+    """taxid -> (lineage names list, lineage taxids list, ranks dict); and name -> taxid for the rest."""
+    tk = shutil.which("taxonkit") or os.path.expanduser("~/.local/bin/taxonkit")
+    out, n2t = {}, {}
+    if not os.path.exists(tk):
+        print("tolasm: taxonkit not found: no lineages (clade filters won't work)", file=sys.stderr)
+        return out, n2t
+    if names_without:
+        r = subprocess.run([tk, "name2taxid"], input="\n".join(names_without), capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            f = line.split("\t")
+            if len(f) >= 2 and f[1] and f[0] not in n2t:
+                n2t[f[0]] = f[1]
+        taxids = set(taxids) | set(n2t.values())
+    if not taxids:
+        return out, n2t
+    r = subprocess.run([tk, "lineage", "-t", "-R"], input="\n".join(sorted(taxids)), capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        f = line.split("\t")
+        if len(f) < 4 or not f[1]:
+            continue
+        names, tids, ranks = f[1].split(";"), f[2].split(";"), f[3].split(";")
+        rk = {}
+        for n, rnk in zip(names, ranks):
+            if rnk in ("kingdom", "phylum", "class", "order", "family", "genus") and rnk not in rk:
+                rk[rnk] = n
+        if "kingdom" not in rk:  # plants and animals sit under a 'kingdom' or a 'clade'; fall back to the 3rd name
+            rk["kingdom"] = names[2] if len(names) > 2 else ""
+        out[f[0]] = (names, tids, rk)
+    return out, n2t
+
+
+def goat_ploidy(taxids, quiet):
+    """taxid -> (ploidy, direct?) from GoaT: two queries per 450 taxids (estimates included, then direct only)."""
+    gc = shutil.which("goat-cli")
+    out = {}
+    if not gc or not taxids:
+        return out
+    import tempfile
+    ids = sorted(taxids)
+    for mode in ("-i", "-x"):
+        for i in range(0, len(ids), 450):
+            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+                f.write("\n".join(ids[i:i + 450]))
+            try:
+                r = subprocess.run([gc, "taxon", "search", "-f", f.name, "-P", mode, "--size", "50000"],
+                                   capture_output=True, text=True, timeout=120)
+            except (OSError, subprocess.TimeoutExpired):
+                r = None
+            os.unlink(f.name)
+            if r is None or r.returncode:
+                if not quiet:
+                    print("tolasm: GoaT not reachable; goat_ploidy left empty", file=sys.stderr)
+                return out
+            for line in r.stdout.splitlines()[1:]:
+                f4 = [x.strip('"') for x in line.split("\t")]
+                if len(f4) >= 4 and f4[3] and f4[3] not in ("None", "null"):
+                    if mode == "-i":
+                        out[f4[0]] = (f4[3], "no")
+                    elif f4[0] in out:
+                        out[f4[0]] = (f4[3], "yes")
+    return out
+
+
+def best_ploidy(r):
+    if r["goat_direct"] == "yes" and r["goat_ploidy"].isdigit():
+        return r["goat_ploidy"], "goat_direct"
+    if r["gs_p"].isdigit() and int(r["gs_p"]) >= 3:
+        return r["gs_p"], "genomescope"
+    one_to_one = r["kmer_ploidy"] == "2" or (r["kmer_ploidy"] == "8" and r["kmer_partition"].startswith("4A4B"))
+    if one_to_one and r["gs_p"] in ("2", ""):
+        return "2", "kmer"
+    return "", ""
+
+
+def refresh(threads, quiet):
+    t0 = time.time()
+    projects = [p for p in sorted(os.listdir(BASE)) if p not in SKIP_PROJECTS and os.path.isdir(os.path.join(BASE, p))]
+    projects.sort(key=lambda p: (PROJECT_ORDER.index(p) if p in PROJECT_ORDER else 99, p))
+    seen = {}  # realpath -> [species, group, [projects], path]
+    for p in projects:
+        for g in ls(os.path.join(BASE, p)):
+            if not g.is_dir():
+                continue
+            for s in ls(g.path):
+                if not s.is_dir():
+                    continue
+                real = os.path.realpath(s.path)
+                if real in seen:
+                    if p not in seen[real][2]:
+                        seen[real][2].append(p)
+                    if s.name not in seen[real][4]:
+                        seen[real][4].append(s.name)
+                    continue
+                seen[real] = [s.name, g.name, [p], s.path, [s.name]]
+    jobs = [(path, sp, g, projs, names) for sp, g, projs, path, names in seen.values()]
+    rows, skipped, done, last = [], [], 0, time.time()
+    with ThreadPoolExecutor(threads) as ex:
+        for res in ex.map(scan_species, jobs, chunksize=8):
+            done += 1
+            if res:
+                (rows if res[0] == "row" else skipped).append(res[1])
+            if not quiet and time.time() - last > 10:
+                print(f"tolasm: scanned {done:,} of {len(jobs):,} species folders", file=sys.stderr)
+                last = time.time()
+    # one row per species name (a species filed under two groups: keep the newest assembly)
+    by = {}
+    for r in rows:
+        cur = by.get(r["species"])
+        if cur is None or os.stat(r["path"]).st_mtime > os.stat(cur["path"]).st_mtime:
+            if cur is not None:
+                skipped.append({"species": r["species"], "group": cur["group"], "reason": f"warning: also under {r['group']}; kept the newer"})
+            by[r["species"]] = r
+    rows = [by[s] for s in sorted(by)]
+    # ToL id letter against the group's usual one: possibly misfiled
+    letters = {}
+    for r in rows:
+        letters.setdefault(r["group"], {}).setdefault(r["tolid"][:1], 0)
+        letters[r["group"]][r["tolid"][:1]] += 1
+    usual = {g: max(c, key=c.get) for g, c in letters.items()}
+    for r in rows:
+        if r["tolid"][:1] != usual[r["group"]]:
+            skipped.append({"species": r["species"], "group": r["group"],
+                            "reason": f"warning: {r['tolid']} under {r['group']} (usually '{usual[r['group']]}'): misfiled?"})
+    lin, n2t = lineages({r["taxid"] for r in rows if r["taxid"]},
+                        sorted({r["species"].replace("_", " ") for r in rows if not r["taxid"]}))
+    for r in rows:
+        if not r["taxid"]:
+            r["taxid"] = n2t.get(r["species"].replace("_", " "), "")
+        names, tids, rk = lin.get(r["taxid"], ([], [], {}))
+        for k in ("kingdom", "phylum", "class", "order", "family", "genus"):
+            r[k] = rk.get(k, "")
+        r["lineage"] = ";".join(f"{n}|{t}" for n, t in zip(names, tids))
+    goat = goat_ploidy({r["taxid"] for r in rows if r["taxid"]}, quiet)
+    for r in rows:
+        r["goat_ploidy"], r["goat_direct"] = goat.get(r["taxid"], ("", ""))
+        r["ploidy"], r["ploidy_from"] = best_ploidy(r)
+    os.makedirs(CACHE, exist_ok=True)
+    tmp = TABLE + f".{os.getpid()}"
+    with open(tmp, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS, delimiter="\t", lineterminator="\n", extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    os.replace(tmp, TABLE)
+    with open(SKIPPED, "w") as f:
+        f.write("species\tgroup\treason\n")
+        for s in sorted(skipped, key=lambda s: (s["reason"].startswith("warning"), s["species"])):
+            f.write(f"{s['species']}\t{s['group']}\t{s['reason']}\n")
+    if not quiet:
+        print(f"tolasm: {len(rows):,} species with an assembly, {sum(1 for s in skipped if not s['reason'].startswith('warning')):,} "
+              f"without, from {len(jobs):,} folders in {len(projects)} projects, in {time.time() - t0:.0f} s", file=sys.stderr)
+
+
+def load():
+    with open(TABLE, newline="") as f:
+        return list(csv.DictReader(f, delimiter="\t"))
+
+
+def in_clade(row, clades):
+    if not clades:
+        return False
+    for name, tid in (x.split("|", 1) for x in row["lineage"].split(";") if "|" in x):
+        if name.lower() in clades or tid in clades:
+            return True
+    return row["species"].replace("_", " ").lower() in clades
+
+
+def ploidy_ok(val, want):
+    if not val or not val.isdigit():
+        return False
+    v = int(val)
+    if want == "poly":
+        return v >= 3
+    if "-" in want:
+        lo, hi = want.split("-", 1)
+        return int(lo) <= v <= int(hi)
+    return v == int(want)
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("-c", "--clade", action="append", default=[])
+    ap.add_argument("-x", "--exclude", action="append", default=[])
+    ap.add_argument("-g", "--group")
+    ap.add_argument("-p", "--project")
+    ap.add_argument("--ploidy")
+    ap.add_argument("--ploidy-from", choices=["best", "kmer", "gs", "goat", "any"], default="best")
+    ap.add_argument("--pairs", action="store_true")
+    ap.add_argument("--level")
+    ap.add_argument("--released", action="store_true")
+    ap.add_argument("-f", "--fields")
+    ap.add_argument("--paths", action="store_true")
+    ap.add_argument("--count", nargs="?", const="group")
+    ap.add_argument("--skipped", action="store_true")
+    ap.add_argument("--refresh", action="store_true")
+    ap.add_argument("--max-age", type=float, default=24.0)
+    ap.add_argument("-j", "--threads", type=int, default=int(os.environ.get("LSB_DJOB_NUMPROC", "0") or 0) or 16)
+    ap.add_argument("-q", "--quiet", action="store_true")
+    ap.add_argument("--list-fields", action="store_true")
+    ap.add_argument("-h", "--help", action="store_true")
+    a, rest = ap.parse_known_args()
+    if a.help:
+        print(__doc__.strip()); return 0
+    if a.list_fields:
+        print("\n".join(FIELDS)); return 0
+    if rest:
+        sys.exit(f"tolasm: unknown arguments: {' '.join(rest)} (tolasm -h)")
+    stale = not os.path.exists(TABLE) or time.time() - os.path.getmtime(TABLE) > a.max_age * 3600
+    if a.refresh or stale:
+        if not a.quiet and not a.refresh:
+            print(f"tolasm: {'no scan yet' if not os.path.exists(TABLE) else 'scan older than ' + str(a.max_age) + ' h'}: "
+                  f"scanning {BASE} (a few minutes)", file=sys.stderr)
+        refresh(a.threads, a.quiet)
+    if a.skipped:
+        sys.stdout.write(open(SKIPPED).read()); return 0
+    rows = load()
+    clades = {c.lower() for x in a.clade for c in x.split(",") if c}
+    excl = {c.lower() for x in a.exclude for c in x.split(",") if c}
+    groups = set(a.group.split(",")) if a.group else None
+    projects = set(a.project.split(",")) if a.project else None
+    out = []
+    for r in rows:
+        if clades and not in_clade(r, clades):
+            continue
+        if excl and in_clade(r, excl):
+            continue
+        if groups and r["group"] not in groups:
+            continue
+        if projects and not projects & set(r["project"].split(",")):
+            continue
+        srcs = (["ploidy", "kmer_ploidy", "gs_p", "goat_ploidy"] if a.ploidy_from == "any" else
+                [{"best": "ploidy", "kmer": "kmer_ploidy", "gs": "gs_p", "goat": "goat_ploidy"}[a.ploidy_from]])
+        if a.ploidy and not any(ploidy_ok(r[s], a.ploidy) for s in srcs):
+            continue
+        if a.pairs and not r["hap2"]:
+            continue
+        if a.level and r["level"].lower() != a.level.lower():
+            continue
+        if a.released:
+            if not r["released_path"]:
+                continue
+            r = dict(r, path=r["released_path"])
+        out.append(r)
+    if a.count:
+        if a.count not in FIELDS:
+            sys.exit(f"tolasm: no column {a.count!r} (tolasm --list-fields)")
+        tally = {}
+        for r in out:
+            tally[r[a.count] or "-"] = tally.get(r[a.count] or "-", 0) + 1
+        print(f"{a.count}\tspecies")
+        for k, n in sorted(tally.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"{k}\t{n}")
+        print(f"total\t{len(out)}")
+        return 0
+    if a.paths:
+        for r in out:
+            print(f"{r['species']}\t{r['path']}")
+        return 0
+    cols = a.fields.split(",") if a.fields else DEFAULT_FIELDS
+    bad = [c for c in cols if c not in FIELDS]
+    if bad:
+        sys.exit(f"tolasm: no column(s) {', '.join(bad)} (tolasm --list-fields lists them)")
+    w = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    w.writerow(cols)
+    for r in out:
+        w.writerow([r.get(c, "") for c in cols])
+    if not a.quiet and sys.stderr.isatty():
+        age = (time.time() - os.path.getmtime(TABLE)) / 3600
+        print(f"tolasm: {len(out):,} species (scan {age:.1f} h old; --refresh rescans)", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.exit(main())

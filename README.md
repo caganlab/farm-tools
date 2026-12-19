@@ -350,6 +350,16 @@ file-count quota. `skills/testing/templates/` has a ready golden harness (`run.s
 `check.sh`) and fuzz scripts (`lsf_run.sh`, `snapshot.sh`, `fuzz_diff.sh`). They are plain shell
 and Python, usable without Claude.
 
+**`bug-repro`** is for bugs found in another tool, typically one you reimplement or compare outputs
+against. It has Claude write them up as a numbered review, then as reproductions: each bug gets a
+self-contained bash block on a tiny input, its verbatim output, what was expected, the source lines
+at a pinned commit, a suggested fix and the upstream issue status. Then, only when you say so, it
+writes GitHub issue drafts ready to paste. `skills/bug-repro/check_repros.py` reruns every repro in
+such a file against an upstream build and diffs each against the output written under it, so a
+file stays true and can be rechecked against a new upstream version. The format follows
+[mmkt's FastK reproductions](https://github.com/ARU-life-sciences/mmkt/blob/main/notes/fastk_repros.md).
+Nothing is ever posted without your yes.
+
 **`release-setup`** makes a repo release-ready, once, before its first release: a CHANGELOG.md, and
 for a Rust tool a cargo-dist (0.34) GitHub workflow that builds binaries for macOS, Linux and Windows
 when a version tag is pushed. Rust libraries and Python packages get source-only releases, and a CI
